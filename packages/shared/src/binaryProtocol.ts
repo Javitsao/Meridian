@@ -1,0 +1,136 @@
+import {
+  BINARY_HEADER_BYTES,
+  BINARY_MAGIC,
+  BINARY_PROTOCOL_VERSION,
+  BINARY_RECORD_BYTES,
+  LAYER_CODE_FLIGHTS,
+  LAYER_CODE_SHIPS,
+  MAX_UINT32,
+} from './constants.js';
+import type { BinaryEntityRecord, TelemetryFrame, TelemetryLayer } from './types.js';
+
+export class BinaryProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BinaryProtocolError';
+  }
+}
+
+function layerToCode(layer: TelemetryLayer): number {
+  switch (layer) {
+    case 'flights':
+      return LAYER_CODE_FLIGHTS;
+    case 'ships':
+      return LAYER_CODE_SHIPS;
+  }
+}
+
+function codeToLayer(code: number): TelemetryLayer {
+  switch (code) {
+    case LAYER_CODE_FLIGHTS:
+      return 'flights';
+    case LAYER_CODE_SHIPS:
+      return 'ships';
+    default:
+      throw new BinaryProtocolError(`Unsupported telemetry layer code: ${code}`);
+  }
+}
+
+export function encodeTelemetryFrame(
+  frame: Omit<TelemetryFrame, 'version'> & { version?: number },
+): ArrayBuffer {
+  const version = frame.version ?? BINARY_PROTOCOL_VERSION;
+  if (version !== BINARY_PROTOCOL_VERSION) {
+    throw new BinaryProtocolError(`Unsupported protocol version: ${version}`);
+  }
+
+  const count = frame.entities.length;
+  const totalBytes = BINARY_HEADER_BYTES + count * BINARY_RECORD_BYTES;
+  const buffer = new ArrayBuffer(totalBytes);
+  const view = new DataView(buffer);
+
+  view.setUint16(0, BINARY_MAGIC, true);
+  view.setUint8(2, version);
+  view.setUint8(3, layerToCode(frame.layer));
+  view.setFloat64(4, frame.timestampMs, true);
+  view.setUint32(12, count, true);
+
+  let offset = BINARY_HEADER_BYTES;
+  for (let i = 0; i < count; i++) {
+    const entity = frame.entities[i]!;
+    if (
+      !Number.isInteger(entity.entityId) ||
+      entity.entityId < 0 ||
+      entity.entityId > MAX_UINT32
+    ) {
+      throw new BinaryProtocolError(
+        `entityId must be an unsigned 32-bit integer, got: ${entity.entityId}`,
+      );
+    }
+
+    view.setUint32(offset, entity.entityId, true);
+    view.setFloat32(offset + 4, entity.lat, true);
+    view.setFloat32(offset + 8, entity.lon, true);
+    view.setFloat32(offset + 12, entity.alt, true);
+    view.setFloat32(offset + 16, entity.heading, true);
+    view.setFloat32(offset + 20, entity.speed, true);
+    offset += BINARY_RECORD_BYTES;
+  }
+
+  return buffer;
+}
+
+export function decodeTelemetryFrame(buffer: ArrayBuffer): TelemetryFrame {
+  if (buffer.byteLength < BINARY_HEADER_BYTES) {
+    throw new BinaryProtocolError(
+      `Frame too short: expected at least ${BINARY_HEADER_BYTES} bytes, got ${buffer.byteLength}`,
+    );
+  }
+
+  const view = new DataView(buffer);
+  const magic = view.getUint16(0, true);
+  if (magic !== BINARY_MAGIC) {
+    throw new BinaryProtocolError(
+      `Invalid frame magic: expected 0x${BINARY_MAGIC.toString(16)}, got 0x${magic.toString(16)}`,
+    );
+  }
+
+  const version = view.getUint8(2);
+  if (version !== BINARY_PROTOCOL_VERSION) {
+    throw new BinaryProtocolError(
+      `Unsupported protocol version: expected ${BINARY_PROTOCOL_VERSION}, got ${version}`,
+    );
+  }
+
+  const layer = codeToLayer(view.getUint8(3));
+  const timestampMs = view.getFloat64(4, true);
+  const count = view.getUint32(12, true);
+
+  const expectedBytes = BINARY_HEADER_BYTES + count * BINARY_RECORD_BYTES;
+  if (buffer.byteLength !== expectedBytes) {
+    throw new BinaryProtocolError(
+      `Frame byte length mismatch: expected ${expectedBytes} bytes for ${count} entities, got ${buffer.byteLength}`,
+    );
+  }
+
+  const entities = new Array<BinaryEntityRecord>(count);
+  let offset = BINARY_HEADER_BYTES;
+  for (let i = 0; i < count; i++) {
+    entities[i] = {
+      entityId: view.getUint32(offset, true),
+      lat: view.getFloat32(offset + 4, true),
+      lon: view.getFloat32(offset + 8, true),
+      alt: view.getFloat32(offset + 12, true),
+      heading: view.getFloat32(offset + 16, true),
+      speed: view.getFloat32(offset + 20, true),
+    };
+    offset += BINARY_RECORD_BYTES;
+  }
+
+  return {
+    version,
+    layer,
+    timestampMs,
+    entities,
+  };
+}

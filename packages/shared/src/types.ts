@@ -1,0 +1,96 @@
+export type TelemetryLayer = 'flights' | 'ships';
+
+export type ServerMode = 'live' | 'replay' | 'hybrid';
+
+export type DataSourceOrigin = 'live' | 'cache' | 'fallback';
+
+export interface BinaryEntityRecord {
+  /** Unsigned 32-bit integer: 24-bit ICAO24 for flights, 9-digit MMSI for ships. */
+  entityId: number;
+  /** Latitude in degrees [-90, 90]. */
+  lat: number;
+  /** Longitude in degrees [-180, 180]. */
+  lon: number;
+  /** Altitude in meters above MSL (0 for ships). */
+  alt: number;
+  /** Heading in degrees clockwise from true North [0, 360). */
+  heading: number;
+  /** Ground speed in meters per second (>= 0). */
+  speed: number;
+}
+
+export interface TelemetryFrame {
+  version: number;
+  layer: TelemetryLayer;
+  timestampMs: number;
+  entities: BinaryEntityRecord[];
+}
+
+export interface EntityMetadata {
+  entityId: number;
+  layer: TelemetryLayer;
+  callsign: string;
+  name?: string;
+  originCountry?: string;
+  category?: string;
+  lat: number;
+  lon: number;
+  alt: number;
+  heading: number;
+  speed: number;
+  lastSeenMs: number;
+}
+
+export interface SatelliteSummary {
+  noradId: number;
+  name: string;
+  line1: string;
+  line2: string;
+  group?: string;
+}
+
+export interface EarthquakeEvent {
+  id: string;
+  lat: number;
+  lon: number;
+  depthKm: number;
+  magnitude: number;
+  place: string;
+  timeMs: number;
+}
+
+export interface RadarQueryResult {
+  centerLat: number;
+  centerLon: number;
+  radiusKm: number;
+  satellites: number[];
+  flights: number[];
+  ships: number[];
+}
+
+export interface LayerCounts {
+  satellites: number;
+  flights: number;
+  ships: number;
+  earthquakes: number;
+}
+
+export interface HealthResponse {
+  status: 'ok';
+  mode: ServerMode;
+  uptimeSec: number;
+  counts: LayerCounts;
+  lastUpdated: {
+    satellites: string | null;
+    flights: string | null;
+    ships: string | null;
+    earthquakes: string | null;
+  };
+}
+
+export interface WsStatusMessage {
+  type: 'status';
+  mode: ServerMode;
+  counts: LayerCounts;
+  serverTimeMs: number;
+}
