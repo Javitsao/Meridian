@@ -1,4 +1,9 @@
 import {
+  QUALITY_PROFILES,
+  type QualityOverride,
+  type QualityTier,
+} from '@meridian/shared';
+import {
   useMeridianStore,
   type LayerVisibility,
 } from '../store/useMeridianStore';
@@ -25,6 +30,16 @@ export const LAYER_TOGGLE_ITEMS: readonly LayerToggleMeta[] = [
   { key: 'clouds', label: 'Clouds', dotClass: 'bg-slate-200' },
 ] as const;
 
+export const QUALITY_OVERRIDE_OPTIONS: ReadonlyArray<{
+  value: QualityOverride;
+  label: string;
+}> = [
+  { value: 'auto', label: 'AUTO' },
+  { value: 'high', label: 'HIGH' },
+  { value: 'medium', label: 'MED' },
+  { value: 'low', label: 'LOW' },
+] as const;
+
 export interface LayerPanelCounts {
   visibleSatellites: number;
   totalSatellites: number;
@@ -47,6 +62,12 @@ export interface LayerPanelViewProps {
   onSetSearchQuery: (query: string) => void;
   onResetFilters: () => void;
   onSelectSearchMatch?: (kind: SearchMatchItem['kind'], id: number) => void;
+  qualityTier?: QualityTier;
+  qualityOverride?: QualityOverride;
+  bloomEnabled?: boolean;
+  effectiveDprCap?: number;
+  autoDegraded?: boolean;
+  onSetQualityOverride?: (override: QualityOverride) => void;
 }
 
 function formatLayerCount(key: keyof LayerVisibility, counts: LayerPanelCounts, visible: boolean): string {
@@ -84,6 +105,12 @@ export function LayerPanelView({
   onSetSearchQuery,
   onResetFilters,
   onSelectSearchMatch,
+  qualityTier = 'high',
+  qualityOverride = 'auto',
+  bloomEnabled = QUALITY_PROFILES.high.bloomEnabled,
+  effectiveDprCap = QUALITY_PROFILES.high.maxDpr,
+  autoDegraded = false,
+  onSetQualityOverride,
 }: LayerPanelViewProps) {
   const filtersActive = hasActiveEntityFilters(filters);
   const queryTrimmed = filters.searchQuery.trim();
@@ -291,6 +318,52 @@ export function LayerPanelView({
           />
         </div>
       </div>
+
+      {/* Phase 4: Selective Bloom & Quality Auto-Degradation Controls (AC-17) */}
+      <div
+        className="mt-3 border-t border-hud-border/40 pt-2.5"
+        data-testid="meridian-quality-section"
+      >
+        <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-slate-400">
+          <span>RENDER QUALITY</span>
+          <span
+            className={autoDegraded ? 'font-semibold text-hud-amber' : 'text-hud-accent'}
+            data-testid="quality-active-tier"
+          >
+            {autoDegraded ? `AUTO-DEGRADED (${qualityTier.toUpperCase()})` : qualityTier.toUpperCase()}
+          </span>
+        </div>
+        <div className="grid grid-cols-4 gap-1">
+          {QUALITY_OVERRIDE_OPTIONS.map((option) => {
+            const active = qualityOverride === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => onSetQualityOverride?.(option.value)}
+                aria-pressed={active}
+                data-testid={`quality-mode-${option.value}`}
+                className={`border px-1 py-1 text-[10px] tracking-wider transition ${
+                  active
+                    ? 'border-hud-accent bg-hud-accent/20 font-semibold text-hud-accent'
+                    : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-accent/70 hover:text-slate-100'
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-1.5 flex items-center justify-between text-[10px] tabular-nums text-slate-400">
+          <span
+            className={bloomEnabled ? 'text-sky-300' : 'text-slate-400'}
+            data-testid="quality-bloom-status"
+          >
+            {bloomEnabled ? 'BLOOM ON' : 'BLOOM OFF'}
+          </span>
+          <span data-testid="quality-dpr-cap">DPR &lt;= {effectiveDprCap.toFixed(2)}x</span>
+        </div>
+      </div>
     </aside>
   );
 }
@@ -317,6 +390,12 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
   const setMinFlightAltitudeM = useMeridianStore((s) => s.setMinFlightAltitudeM);
   const setSearchQuery = useMeridianStore((s) => s.setSearchQuery);
   const resetFilters = useMeridianStore((s) => s.resetFilters);
+  const qualityTier = useMeridianStore((s) => s.qualityTier);
+  const qualityOverride = useMeridianStore((s) => s.qualityOverride);
+  const bloomEnabled = useMeridianStore((s) => s.bloomEnabled);
+  const effectiveDprCap = useMeridianStore((s) => s.effectiveDprCap);
+  const autoDegraded = useMeridianStore((s) => s.autoDegraded);
+  const setQualityOverride = useMeridianStore((s) => s.setQualityOverride);
 
   return (
     <LayerPanelView
@@ -339,6 +418,12 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
       onSetSearchQuery={setSearchQuery}
       onResetFilters={resetFilters}
       onSelectSearchMatch={onSelectSearchMatch}
+      qualityTier={qualityTier}
+      qualityOverride={qualityOverride}
+      bloomEnabled={bloomEnabled}
+      effectiveDprCap={effectiveDprCap}
+      autoDegraded={autoDegraded}
+      onSetQualityOverride={setQualityOverride}
     />
   );
 }

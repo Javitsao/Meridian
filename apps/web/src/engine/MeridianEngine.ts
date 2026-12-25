@@ -2,8 +2,11 @@ import {
   DEFAULT_RADAR_RADIUS_KM,
   EARTH_RADIUS_SCENE,
   type BinaryEntityRecord,
+  type BloomConfig,
   type EarthquakeEvent,
   type EntityMetadata,
+  type QualityOverride,
+  type QualityTier,
   type TelemetryFrame,
   type TelemetryLayer,
   type WsStatusMessage,
@@ -38,6 +41,12 @@ import {
 import { CameraController, type ControlsLike, type LockedTarget } from './CameraController';
 import { Earth, type EarthOptions } from './Earth';
 import { FlightLayer } from './FlightLayer';
+import {
+  PerformanceMonitor,
+  detectRecommendedQualityTier,
+  type PerformanceSnapshot,
+} from './PerformanceMonitor';
+import { PostProcessing, type PostProcessingOptions } from './PostProcessing';
 import { RadarLayer } from './RadarLayer';
 import { SatelliteLayer } from './SatelliteLayer';
 import { ShipLayer } from './ShipLayer';
@@ -86,6 +95,16 @@ export interface MeridianEngineOptions {
   earthquakes?: readonly EarthquakeEvent[];
   /** Optional Earth configuration overrides. */
   earthOptions?: EarthOptions;
+  /** Optional initial auto-mode quality tier (defaults to device capability detection). */
+  initialQualityTier?: QualityTier;
+  /** Optional initial user quality override (defaults to current store value). */
+  initialQualityOverride?: QualityOverride;
+  /** Optional selective Bloom configuration overrides. */
+  bloomOptions?: Partial<BloomConfig>;
+  /** Optional post-processing pipeline factory for deterministic testing. */
+  createPostProcessingPipeline?: PostProcessingOptions['createPipeline'];
+  /** Optional raw devicePixelRatio override for deterministic DPR cap testing. */
+  devicePixelRatio?: number;
 }
 
 export const DEFAULT_CAMERA_NEAR = 0.5;
@@ -197,12 +216,15 @@ export class MeridianEngine {
   public readonly ships: ShipLayer;
   public readonly staticLayers: StaticLayers;
   public readonly radarLayer: RadarLayer;
+  public readonly performanceMonitor: PerformanceMonitor;
+  public readonly postProcessing: PostProcessing;
   public readonly telemetryClient: TelemetryClient | null;
 
   private readonly container: HTMLElement;
   private readonly starfield: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
   private readonly worker: SatelliteWorkerLike;
   private readonly abortController: AbortController | null;
+  private readonly devicePixelRatioOverride?: number;
   private readonly onFpsSample?: (fps: number) => void;
   private readonly onFrameDelta?: (deltaMs: number) => void;
 
@@ -223,6 +245,9 @@ export class MeridianEngine {
   private lastOrbitPredictedSimTimeMs = Number.NaN;
   private syncedSelectedNoradId: number | null = null;
   private appliedFiltersRef: EntityFilters | null = null;
+  private appliedQualityOverride: QualityOverride;
+  private appliedQualityRevision: number;
+  private appliedEffectiveDpr = 1;
 
   private pointerDownPos: { x: number; y: number; button: number } | null = null;
   private readonly tmpTargetPos = new THREE.Vector3();
@@ -235,8 +260,12 @@ export class MeridianEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    this.postProcessing.setSize(width, height);
+    const maxDpr = this.performanceMonitor.getActiveProfile().maxDpr;
+    const dpr = this.computeEffectiveDpr(maxDpr);
+    this.appliedEffectiveDpr = dpr;
     this.renderer.setPixelRatio(dpr);
+    this.postProcessing.setPixelRatio(dpr);
     this.satellites.setPixelRatio(dpr);
   };
 
@@ -422,6 +451,7 @@ export class MeridianEngine {
 
   constructor(options: MeridianEngineOptions) {
     this.container = options.container;
+    this.devicePixelRatioOverride = options.devicePixelRatio;
     this.onFpsSample = options.onFpsSample;
     this.onFrameDelta = options.onFrameDelta;
 
@@ -432,6 +462,16 @@ export class MeridianEngine {
     this.internalSimTimeMs = initialSimTimeMs;
     this.lastFlushedSimTimeMs = initialSimTimeMs;
     this.renderClockMs = typeof performance !== 'undefined' ? performance.now() : 0;
+
+    const initialTier = options.initialQualityTier ?? detectRecommendedQualityTier();
+    const initialOverride = options.initialQualityOverride ?? initialStore.qualityOverride;
+    this.performanceMonitor = new PerformanceMonitor({
+      initialTier,
+      initialOverride,
+    });
+    this.appliedQualityOverride = initialOverride;
+    this.appliedQualityRevision = initialStore.qualityRevision;
+    const initialProfile = this.performanceMonitor.getActiveProfile();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#020617');
@@ -453,10 +493,35 @@ export class MeridianEngine {
         powerPreference: 'high-performance',
       });
 
-    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const dpr = this.computeEffectiveDpr(initialProfile.maxDpr);
+    this.appliedEffectiveDpr = dpr;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height);
     this.container.appendChild(this.renderer.domElement);
+
+    this.postProcessing = new PostProcessing({
+      renderer: this.renderer,
+      scene: this.scene,
+      camera: this.camera,
+      width,
+      height,
+      pixelRatio: dpr,
+      bloom: {
+        ...options.bloomOptions,
+        enabled:
+          options.bloomOptions?.enabled !== undefined
+            ? options.bloomOptions.enabled && initialProfile.bloomEnabled
+            : initialProfile.bloomEnabled,
+      },
+      createPipeline: options.createPostProcessingPipeline,
+    });
+
+    initialStore.setQualityStatus({
+      tier: initialProfile.tier,
+      bloomEnabled: this.postProcessing.isBloomEnabled(),
+      maxDpr: initialProfile.maxDpr,
+      autoDegraded: this.performanceMonitor.isAutoDegraded(),
+    });
 
     this.controls =
       options.createControls?.(this.camera, this.renderer.domElement) ??
@@ -543,6 +608,49 @@ export class MeridianEngine {
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
+  }
+
+  private computeEffectiveDpr(maxDpr: number): number {
+    const rawDpr =
+      this.devicePixelRatioOverride ??
+      (typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? window.devicePixelRatio || 1
+        : 1);
+    return Math.max(0.5, Math.min(rawDpr, maxDpr));
+  }
+
+  private applyQualitySnapshot(snapshot: PerformanceSnapshot): void {
+    const { profile, autoDegraded } = snapshot;
+    this.postProcessing.setBloomEnabled(profile.bloomEnabled);
+
+    const nextDpr = this.computeEffectiveDpr(profile.maxDpr);
+    if (Math.abs(nextDpr - this.appliedEffectiveDpr) > 1e-4) {
+      this.appliedEffectiveDpr = nextDpr;
+      this.renderer.setPixelRatio(nextDpr);
+      this.postProcessing.setPixelRatio(nextDpr);
+      this.satellites.setPixelRatio(nextDpr);
+    }
+
+    useMeridianStore.getState().setQualityStatus({
+      tier: profile.tier,
+      bloomEnabled: this.postProcessing.isBloomEnabled(),
+      maxDpr: profile.maxDpr,
+      autoDegraded,
+    });
+  }
+
+  public getEffectivePixelRatio(): number {
+    return this.appliedEffectiveDpr;
+  }
+
+  public setQualityOverride(override: QualityOverride): void {
+    if (this.disposed) return;
+    useMeridianStore.getState().setQualityOverride(override);
+    const updatedStore = useMeridianStore.getState();
+    this.appliedQualityOverride = updatedStore.qualityOverride;
+    this.appliedQualityRevision = updatedStore.qualityRevision;
+    const snap = this.performanceMonitor.setOverride(override);
+    this.applyQualitySnapshot(snap);
   }
 
   private initWorker(customFactory?: () => SatelliteWorkerLike): SatelliteWorkerLike {
@@ -1117,7 +1225,24 @@ export class MeridianEngine {
       this.radarLayer.clearScan();
     }
 
-    this.renderer.render(this.scene, this.camera);
+    // Sync explicit user quality override & evaluate sustained-FPS auto-degradation (AC-17)
+    if (
+      state.qualityOverride !== this.appliedQualityOverride ||
+      state.qualityRevision !== this.appliedQualityRevision
+    ) {
+      this.appliedQualityOverride = state.qualityOverride;
+      this.appliedQualityRevision = state.qualityRevision;
+      const overrideSnap = this.performanceMonitor.setOverride(state.qualityOverride);
+      this.applyQualitySnapshot(overrideSnap);
+    }
+    if (safeDeltaMs > 0) {
+      const perfSnap = this.performanceMonitor.recordFrame(safeDeltaMs);
+      if (perfSnap.changed) {
+        this.applyQualitySnapshot(perfSnap);
+      }
+    }
+
+    this.postProcessing.render(safeDeltaMs / 1000);
   }
 
   public start(): void {
@@ -1200,6 +1325,7 @@ export class MeridianEngine {
     this.scene.remove(this.starfield);
     this.starfield.geometry.dispose();
     this.starfield.material.dispose();
+    this.postProcessing.dispose();
     this.renderer.dispose();
 
     if (this.renderer.domElement.parentNode === this.container) {

@@ -4,10 +4,20 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 const texturesDir = resolve(__dirname, 'public/textures');
+
+function detectBundledTextureUrl(baseName: string): string | false {
+  for (const ext of ['webp', 'jpg', 'png']) {
+    if (existsSync(resolve(texturesDir, `${baseName}.${ext}`))) {
+      return `/textures/${baseName}.${ext}`;
+    }
+  }
+  return false;
+}
+
 const availableTextures = {
-  day: existsSync(resolve(texturesDir, 'earth_day_4k.webp')),
-  night: existsSync(resolve(texturesDir, 'earth_night_4k.webp')),
-  clouds: existsSync(resolve(texturesDir, 'earth_clouds_4k.webp')),
+  day: detectBundledTextureUrl('earth_day_4k'),
+  night: detectBundledTextureUrl('earth_night_4k'),
+  clouds: detectBundledTextureUrl('earth_clouds_4k'),
 };
 
 export default defineConfig({
@@ -19,6 +29,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('node_modules/three/examples/')) return 'vendor-three-addons';
           if (id.includes('node_modules/three/')) return 'vendor-three';
           if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
             return 'vendor-react';

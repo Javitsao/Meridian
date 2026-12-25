@@ -241,4 +241,43 @@ describe('useMeridianStore state & simulation controls', () => {
     store.clearRadarQuery();
     expect(useMeridianStore.getState().radarQuery).toBeNull();
   });
+
+  it('manages Phase 4 qualityTier, qualityOverride, Bloom flag, DPR cap, and auto-degraded status (AC-17)', () => {
+    const store = useMeridianStore.getState();
+
+    store.setQualityOverride('medium');
+    expect(useMeridianStore.getState().qualityOverride).toBe('medium');
+    expect(useMeridianStore.getState().qualityTier).toBe('medium');
+    expect(useMeridianStore.getState().bloomEnabled).toBe(false);
+    expect(useMeridianStore.getState().effectiveDprCap).toBe(1.25);
+    expect(useMeridianStore.getState().autoDegraded).toBe(false);
+
+    store.setQualityOverride('low');
+    expect(useMeridianStore.getState().qualityTier).toBe('low');
+    expect(useMeridianStore.getState().effectiveDprCap).toBe(1.0);
+
+    const revBeforeAuto = useMeridianStore.getState().qualityRevision;
+    store.setQualityOverride('auto');
+    expect(useMeridianStore.getState().qualityOverride).toBe('auto');
+    expect(useMeridianStore.getState().qualityTier).toBe('high');
+    expect(useMeridianStore.getState().bloomEnabled).toBe(true);
+    expect(useMeridianStore.getState().qualityRevision).toBe(revBeforeAuto + 1);
+
+    // Engine reports auto-degradation under sustained < 40 FPS
+    store.setQualityStatus({
+      tier: 'medium',
+      bloomEnabled: false,
+      maxDpr: 1.25,
+      autoDegraded: true,
+    });
+    expect(useMeridianStore.getState().qualityTier).toBe('medium');
+    expect(useMeridianStore.getState().bloomEnabled).toBe(false);
+    expect(useMeridianStore.getState().autoDegraded).toBe(true);
+
+    // Re-selecting 'auto' bumps revision so engine cleanly re-arms monitoring
+    const revBeforeRearm = useMeridianStore.getState().qualityRevision;
+    store.setQualityOverride('auto');
+    expect(useMeridianStore.getState().qualityRevision).toBe(revBeforeRearm + 1);
+    expect(useMeridianStore.getState().autoDegraded).toBe(false);
+  });
 });

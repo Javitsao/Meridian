@@ -1,10 +1,13 @@
-import type {
-  EntityMetadata,
-  LockedTarget,
-  RadarQueryResult,
-  SatelliteTelemetry,
-  ServerMode,
-  TelemetryLayer,
+import {
+  QUALITY_PROFILES,
+  type EntityMetadata,
+  type LockedTarget,
+  type QualityOverride,
+  type QualityTier,
+  type RadarQueryResult,
+  type SatelliteTelemetry,
+  type ServerMode,
+  type TelemetryLayer,
 } from '@meridian/shared';
 import { create } from 'zustand';
 import {
@@ -68,6 +71,12 @@ export interface MeridianState {
   radarSatelliteHits: RadarEntityHit[];
   radarFlightHits: RadarEntityHit[];
   radarShipHits: RadarEntityHit[];
+  qualityTier: QualityTier;
+  qualityOverride: QualityOverride;
+  qualityRevision: number;
+  bloomEnabled: boolean;
+  effectiveDprCap: number;
+  autoDegraded: boolean;
   setFps: (fps: number) => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
   setServerMode: (mode: ServerMode) => void;
@@ -108,6 +117,13 @@ export interface MeridianState {
   toggleRadarArmed: () => void;
   setRadarQueryOutput: (output: SpatialRadarOutput, disarm?: boolean) => void;
   clearRadarQuery: () => void;
+  setQualityOverride: (override: QualityOverride) => void;
+  setQualityStatus: (status: {
+    tier: QualityTier;
+    bloomEnabled: boolean;
+    maxDpr: number;
+    autoDegraded: boolean;
+  }) => void;
 }
 
 export const useMeridianStore = create<MeridianState>((set) => ({
@@ -147,6 +163,12 @@ export const useMeridianStore = create<MeridianState>((set) => ({
   radarSatelliteHits: [],
   radarFlightHits: [],
   radarShipHits: [],
+  qualityTier: 'high',
+  qualityOverride: 'auto',
+  qualityRevision: 0,
+  bloomEnabled: QUALITY_PROFILES.high.bloomEnabled,
+  effectiveDprCap: QUALITY_PROFILES.high.maxDpr,
+  autoDegraded: false,
 
   setFps: (fps) => set({ fps: Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0 }),
   setConnectionStatus: (connectionStatus) => set({ connectionStatus }),
@@ -384,5 +406,46 @@ export const useMeridianStore = create<MeridianState>((set) => ({
       radarFlightHits: [],
       radarShipHits: [],
       radarArmed: false,
+    }),
+  setQualityOverride: (qualityOverride) =>
+    set((state) => {
+      if (qualityOverride === 'auto') {
+        const high = QUALITY_PROFILES.high;
+        return {
+          qualityOverride: 'auto',
+          qualityRevision: state.qualityRevision + 1,
+          qualityTier: 'high',
+          bloomEnabled: high.bloomEnabled,
+          effectiveDprCap: high.maxDpr,
+          autoDegraded: false,
+        };
+      }
+
+      const profile = QUALITY_PROFILES[qualityOverride];
+      return {
+        qualityOverride,
+        qualityRevision: state.qualityRevision + 1,
+        qualityTier: profile.tier,
+        bloomEnabled: profile.bloomEnabled,
+        effectiveDprCap: profile.maxDpr,
+        autoDegraded: false,
+      };
+    }),
+  setQualityStatus: ({ tier, bloomEnabled, maxDpr, autoDegraded }) =>
+    set((state) => {
+      if (
+        state.qualityTier === tier &&
+        state.bloomEnabled === bloomEnabled &&
+        state.effectiveDprCap === maxDpr &&
+        state.autoDegraded === autoDegraded
+      ) {
+        return state;
+      }
+      return {
+        qualityTier: tier,
+        bloomEnabled,
+        effectiveDprCap: maxDpr,
+        autoDegraded,
+      };
     }),
 }));

@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+**/dist
+**/coverage
+.git
+.gitignore
+.agents/autopilot
+e2e
+e2e-screenshots
+playwright-report
+test-results
+.env
+.env.*
+apps/server/.cache
+*.log
+.DS_Store

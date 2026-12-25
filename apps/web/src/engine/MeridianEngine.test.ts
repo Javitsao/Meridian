@@ -684,4 +684,128 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
     expect(engine.radarLayer.isDisposed()).toBe(true);
     expect(engine.cameraController.isDisposed()).toBe(true);
   });
+
+  it('integrates Phase 4 PostProcessing Bloom, 5s FPS auto-degradation (DPR <= 1.25, Bloom OFF), and explicit quality overrides (AC-17)', () => {
+    const startUtc = Date.UTC(2026, 11, 26, 0, 30, 0);
+    useMeridianStore.setState({
+      fps: 0,
+      connectionStatus: 'offline',
+      tleSource: 'loading',
+      satelliteCount: 0,
+      simTimeMs: startUtc,
+      timeScale: 1,
+      paused: false,
+      qualityTier: 'high',
+      qualityOverride: 'auto',
+      qualityRevision: 0,
+      bloomEnabled: true,
+      effectiveDprCap: 2.0,
+      autoDegraded: false,
+    });
+
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enableDamping: false,
+      dampingFactor: 0,
+      minDistance: 0,
+      maxDistance: 0,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const composerRender = vi.fn();
+    const composerSetPixelRatio = vi.fn();
+    const composerSetSize = vi.fn();
+    const composerDispose = vi.fn();
+    const bloomPass = {
+      enabled: true,
+      strength: 0.42,
+      radius: 0.38,
+      threshold: 0.62,
+      dispose: vi.fn(),
+    };
+
+    const engine = new MeridianEngine({
+      container,
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: () => createInlineSatelliteWorker(),
+      tleText: FALLBACK_TLE_TEXT,
+      earthOptions: { loadExternalTextures: false },
+      initialQualityTier: 'high',
+      initialQualityOverride: 'auto',
+      devicePixelRatio: 2,
+      bloomOptions: { strength: 0.5, radius: 0.4, threshold: 0.65 },
+      createPostProcessingPipeline: () => ({
+        bloomPass,
+        render: composerRender,
+        setSize: composerSetSize,
+        setPixelRatio: composerSetPixelRatio,
+        dispose: composerDispose,
+      }),
+    });
+
+    // High quality starts with Bloom ON via EffectComposer and DPR = 2
+    expect(engine.postProcessing.isBloomEnabled()).toBe(true);
+    expect(engine.postProcessing.isUsingComposer()).toBe(true);
+    expect(engine.getEffectivePixelRatio()).toBe(2);
+    expect(bloomPass.strength).toBeCloseTo(0.5, 6);
+
+    // Steady 16.6 ms frames keep quality at 'high' and render through composer
+    for (let i = 0; i < 60; i++) {
+      engine.stepFrame(16.6);
+    }
+    expect(composerRender).toHaveBeenCalledTimes(60);
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(useMeridianStore.getState().qualityTier).toBe('high');
+    expect(useMeridianStore.getState().bloomEnabled).toBe(true);
+    expect(useMeridianStore.getState().autoDegraded).toBe(false);
+
+    // Sustained 33.3 ms (~30 FPS) over 5+ seconds triggers automatic step-down to 'medium'
+    for (let i = 0; i < 155; i++) {
+      engine.stepFrame(33.3);
+    }
+
+    const degradedState = useMeridianStore.getState();
+    expect(degradedState.qualityTier).toBe('medium');
+    expect(degradedState.bloomEnabled).toBe(false);
+    expect(degradedState.autoDegraded).toBe(true);
+    expect(degradedState.effectiveDprCap).toBeLessThanOrEqual(1.25);
+    expect(engine.postProcessing.isBloomEnabled()).toBe(false);
+    expect(engine.postProcessing.isUsingComposer()).toBe(false);
+    expect(engine.getEffectivePixelRatio()).toBeLessThanOrEqual(1.25);
+    expect(renderer.setPixelRatio).toHaveBeenCalledWith(1.25);
+    expect(composerSetPixelRatio).toHaveBeenCalledWith(1.25);
+
+    // Subsequent frames bypass composer and call direct renderer.render
+    const directCallsBefore = (renderer.render as ReturnType<typeof vi.fn>).mock.calls.length;
+    const composerCallsBefore = composerRender.mock.calls.length;
+    engine.stepFrame(16.6);
+    expect((renderer.render as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+      directCallsBefore + 1,
+    );
+    expect(composerRender.mock.calls.length).toBe(composerCallsBefore);
+
+    // Explicit user override ('high') re-enables Bloom + DPR 2 and resists sustained low FPS
+    useMeridianStore.getState().setQualityOverride('high');
+    for (let i = 0; i < 180; i++) {
+      engine.stepFrame(33.3);
+    }
+    expect(useMeridianStore.getState().qualityTier).toBe('high');
+    expect(useMeridianStore.getState().bloomEnabled).toBe(true);
+    expect(useMeridianStore.getState().autoDegraded).toBe(false);
+    expect(engine.postProcessing.isBloomEnabled()).toBe(true);
+    expect(engine.getEffectivePixelRatio()).toBe(2);
+
+    engine.dispose();
+    expect(engine.postProcessing.isDisposed()).toBe(true);
+    expect(composerDispose).toHaveBeenCalledTimes(1);
+  });
 });

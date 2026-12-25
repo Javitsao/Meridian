@@ -36,3 +36,36 @@ export const LAYER_CODE_FLIGHTS = 1;
 export const LAYER_CODE_SHIPS = 2;
 
 export const MAX_UINT32 = 0xffffffff;
+
+/** Phase 4 performance auto-degradation thresholds (AC-17). */
+export const AUTO_DEGRADE_FPS_THRESHOLD = 40;
+export const AUTO_DEGRADE_WINDOW_MS = 5_000;
+export const DEGRADED_MAX_DPR = 1.25;
+
+export const DEFAULT_BLOOM_CONFIG = Object.freeze({
+  enabled: true,
+  strength: 0.42,
+  radius: 0.38,
+  threshold: 0.62,
+} as const);
+
+export const QUALITY_PROFILES = Object.freeze({
+  high: Object.freeze({
+    tier: 'high' as const,
+    bloomEnabled: true,
+    maxDpr: 2.0,
+    textureScale: 1.0,
+  }),
+  medium: Object.freeze({
+    tier: 'medium' as const,
+    bloomEnabled: false,
+    maxDpr: DEGRADED_MAX_DPR,
+    textureScale: 0.75,
+  }),
+  low: Object.freeze({
+    tier: 'low' as const,
+    bloomEnabled: false,
+    maxDpr: 1.0,
+    textureScale: 0.5,
+  }),
+} as const);

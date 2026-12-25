@@ -68,6 +68,8 @@ export interface EarthquakesResponse {
 
 export interface ReplayStatusResponse {
   mode: ReplayMode;
+  /** Effective backend telemetry mode (`live` | `replay` | `hybrid`), matching `/api/health`. */
+  serverMode?: ServerMode;
   recording: boolean;
   frameCount: number;
   durationSec: number;
@@ -167,4 +169,22 @@ export interface WsStatusMessage {
   mode: ServerMode;
   counts: LayerCounts;
   serverTimeMs: number;
+}
+
+export type QualityTier = 'high' | 'medium' | 'low';
+
+export type QualityOverride = 'auto' | QualityTier;
+
+export interface QualityProfile {
+  tier: QualityTier;
+  bloomEnabled: boolean;
+  maxDpr: number;
+  textureScale: number;
+}
+
+export interface BloomConfig {
+  enabled: boolean;
+  strength: number;
+  radius: number;
+  threshold: number;
 }

@@ -1,4 +1,9 @@
-import { useMeridianStore, type ConnectionStatus, type TleSourceStatus } from '../store/useMeridianStore';
+import {
+  useMeridianStore,
+  type ConnectionStatus,
+  type TleSourceStatus,
+} from '../store/useMeridianStore';
+import type { QualityTier } from '@meridian/shared';
 
 export function formatUtcTimestamp(epochMs: number): string {
   const safeMs = Number.isFinite(epochMs) ? epochMs : Date.now();
@@ -15,6 +20,8 @@ export interface TopBarViewProps {
   shipCount?: number;
   connectionStatus: ConnectionStatus;
   tleSource: TleSourceStatus;
+  qualityTier?: QualityTier;
+  autoDegraded?: boolean;
   referenceNowMs?: number;
 }
 
@@ -28,6 +35,8 @@ export function TopBarView({
   shipCount = 0,
   connectionStatus,
   tleSource,
+  qualityTier = 'high',
+  autoDegraded = false,
   referenceNowMs = Date.now(),
 }: TopBarViewProps) {
   const isLive = !paused && timeScale === 1 && Math.abs(simTimeMs - referenceNowMs) < 3000;
@@ -44,6 +53,12 @@ export function TopBarView({
       : connectionStatus === 'replay'
         ? 'text-hud-amber'
         : 'text-slate-400';
+
+  const qualityTone = autoDegraded
+    ? 'text-hud-amber'
+    : qualityTier === 'high'
+      ? 'text-hud-accent'
+      : 'text-slate-300';
 
   return (
     <header
@@ -76,6 +91,10 @@ export function TopBarView({
           SHP: {shipCount.toLocaleString('en-US')}
         </span>
         <span data-testid="topbar-fps">FPS: {fps}</span>
+        <span className={`uppercase ${qualityTone}`} data-testid="topbar-quality-tier">
+          GFX: {qualityTier}
+          {autoDegraded ? '!' : ''}
+        </span>
         <span className="uppercase text-slate-400" data-testid="topbar-tle-source">
           TLE: {tleSource}
         </span>
@@ -97,6 +116,8 @@ export function TopBar() {
   const shipCount = useMeridianStore((s) => s.shipCount);
   const connectionStatus = useMeridianStore((s) => s.connectionStatus);
   const tleSource = useMeridianStore((s) => s.tleSource);
+  const qualityTier = useMeridianStore((s) => s.qualityTier);
+  const autoDegraded = useMeridianStore((s) => s.autoDegraded);
 
   return (
     <TopBarView
@@ -109,6 +130,8 @@ export function TopBar() {
       shipCount={shipCount}
       connectionStatus={connectionStatus}
       tleSource={tleSource}
+      qualityTier={qualityTier}
+      autoDegraded={autoDegraded}
     />
   );
 }

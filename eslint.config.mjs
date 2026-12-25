@@ -21,6 +21,7 @@ export default tseslint.config(
       'packages/shared/src/**/*.ts',
       'apps/server/src/**/*.ts',
       'e2e/**/*.ts',
+      'scripts/**/*.mjs',
       '**/*.config.{js,mjs,ts}',
     ],
     languageOptions: {

@@ -54,7 +54,7 @@ export interface BuildServerOptions {
 const UINT32_CANONICAL_PATTERN = /^(0|[1-9]\d{0,9})$/;
 const MAX_WS_CLIENT_PAYLOAD_BYTES = 4096;
 const MAX_ERROR_MESSAGE_LENGTH = 256;
-const LOOPBACK_ORIGIN_PATTERN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 const HTTP_STATUS_LABELS: Record<number, string> = {
   400: 'Bad Request',
@@ -83,20 +83,30 @@ const KNOWN_ROUTE_ALLOWED_METHODS: ReadonlyArray<{
   {
     match: (p) => p === '/api/replay/mode',
     allow: 'POST',
-    hint: 'Use POST with "Content-Type: application/json" and body { "mode": "live" | "replay" }.',
+    hint: 'Use POST with "Content-Type: application/json" and body { "mode": "live" | "replay" | "hybrid" }.',
   },
   { match: (p) => p === '/ws/telemetry', allow: 'GET' },
 ];
 
 const UNSUPPORTED_MEDIA_TYPE_MESSAGE =
-  'Unsupported Content-Type. Set header "Content-Type: application/json" with body { "mode": "live" | "replay" }.';
+  'Unsupported Content-Type. Set header "Content-Type: application/json" with body { "mode": "live" | "replay" | "hybrid" }.';
 
 function isOriginAllowed(origin: string | undefined, extraAllowedOrigins: readonly string[]): boolean {
-  if (!origin) return true; // Same-origin / CLI / server-to-server requests without Origin header
-  const normalized = origin.trim().replace(/\/$/, '');
-  if (!normalized || normalized.toLowerCase() === 'null') return false;
-  if (LOOPBACK_ORIGIN_PATTERN.test(normalized)) return true;
-  return extraAllowedOrigins.includes(normalized);
+  if (origin === undefined) return true; // Same-origin / CLI / server-to-server requests without Origin header
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    // Reject explicit port 0 (URL parser normalizes valid ports 1..65535 and throws for > 65535)
+    if (parsed.port === '0' || /:0(?:$|[/?#])/.test(trimmed)) return false;
+    if (parsed.username || parsed.password) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    if (LOOPBACK_HOSTNAMES.has(hostname)) return true;
+    return extraAllowedOrigins.includes(parsed.origin);
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeErrorMessage(raw: unknown): string {
@@ -511,10 +521,36 @@ export async function buildServer(
       return liveValues;
     };
 
-    const source = activeServerMode === 'live' ? 'live' : 'fallback';
-    reply
-      .header('X-Meridian-Source', source)
-      .header('X-Meridian-Updated-At', new Date(nowMs).toISOString());
+    const isLiveOnly = activeServerMode === 'live';
+    const flightsUpdatedIso = isLiveOnly
+      ? openSky.getStatus().updatedAt
+      : (openSky.getStatus().updatedAt ?? lastReplayFlightUpdateIso);
+    const shipsUpdatedIso = isLiveOnly
+      ? aisStream.getStatus().updatedAt
+      : (aisStream.getStatus().updatedAt ?? lastReplayShipUpdateIso);
+
+    let latestUpdatedIso: string | null = null;
+    if (flightsUpdatedIso && shipsUpdatedIso) {
+      latestUpdatedIso =
+        Date.parse(flightsUpdatedIso) >= Date.parse(shipsUpdatedIso)
+          ? flightsUpdatedIso
+          : shipsUpdatedIso;
+    } else {
+      latestUpdatedIso = flightsUpdatedIso ?? shipsUpdatedIso ?? null;
+    }
+
+    const hasLiveEntities = flightCache.activeCount(nowMs) > 0 || shipCache.activeCount(nowMs) > 0;
+    const source =
+      activeServerMode === 'live'
+        ? 'live'
+        : activeServerMode === 'hybrid' && hasLiveEntities
+          ? 'live'
+          : 'fallback';
+
+    reply.header('X-Meridian-Source', source);
+    if (latestUpdatedIso) {
+      reply.header('X-Meridian-Updated-At', latestUpdatedIso);
+    }
 
     return {
       flights: resolveLayerMeta('flights').map((m) => ({
@@ -589,12 +625,15 @@ export async function buildServer(
   });
 
   app.get('/api/replay/status', async (): Promise<ReplayStatusResponse> => {
-    return replayManager.getStatus();
+    return {
+      ...replayManager.getStatus(),
+      serverMode: activeServerMode,
+    };
   });
 
   app.post<{ Body: { mode?: unknown } }>('/api/replay/mode', async (request, reply) => {
     const originHeader = request.headers.origin;
-    if (originHeader && !isOriginAllowed(originHeader, config.corsOrigins)) {
+    if (originHeader !== undefined && !isOriginAllowed(originHeader, config.corsOrigins)) {
       return sendApiError(reply, 403, 'Cross-origin mode changes are forbidden for this Origin.');
     }
 
@@ -608,20 +647,27 @@ export async function buildServer(
       body && typeof body === 'object' && !Array.isArray(body)
         ? (body as { mode?: unknown }).mode
         : undefined;
-    if (requestedMode !== 'live' && requestedMode !== 'replay') {
+    if (requestedMode !== 'live' && requestedMode !== 'replay' && requestedMode !== 'hybrid') {
       return sendApiError(
         reply,
         400,
-        'Invalid replay mode. Body must be { "mode": "live" | "replay" }.',
+        'Invalid replay mode. Body must be { "mode": "live" | "replay" | "hybrid" }.',
       );
     }
 
     const modeChanged = activeServerMode !== requestedMode;
     activeServerMode = requestedMode;
-    replayManager.setRecording(requestedMode === 'live');
-    const updatedStatus = replayManager.setMode(requestedMode);
+    const nextReplayMode: ReplayMode = requestedMode === 'live' ? 'live' : 'replay';
+    const updatedStatus = replayManager.setMode(nextReplayMode);
+    // Keep recording enabled in both 'live' and 'hybrid' modes (after setMode which disables it for 'replay')
+    replayManager.setRecording(requestedMode !== 'replay');
+    const finalStatus: ReplayStatusResponse = {
+      ...updatedStatus,
+      recording: replayManager.isRecording(),
+      serverMode: activeServerMode,
+    };
 
-    if (requestedMode === 'replay') {
+    if (requestedMode === 'replay' || requestedMode === 'hybrid') {
       const switchIso = new Date(now()).toISOString();
       lastReplayFlightUpdateIso = switchIso;
       lastReplayShipUpdateIso = switchIso;
@@ -634,7 +680,7 @@ export async function buildServer(
       broadcastToAll(buildLayerBinaryFrame('ships', false));
     }
 
-    return updatedStatus;
+    return finalStatus;
   });
 
   // --- Binary WebSocket Telemetry Endpoint (SPEC Section 4.2) ---

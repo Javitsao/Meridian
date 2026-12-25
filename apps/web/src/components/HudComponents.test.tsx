@@ -366,4 +366,67 @@ describe('Phase 1 HUD Components (AC-07 & AC-08)', () => {
     expect(radarHtml).toContain('EVA101');
     expect(radarHtml).toContain('EVER VOYAGER 102');
   });
+
+  it('renders Phase 4 TopBar quality indicator and LayerPanel quality/Bloom override controls (AC-17)', () => {
+    const degradedTopBar = renderToStaticMarkup(
+      <TopBarView
+        simTimeMs={Date.UTC(2026, 11, 26, 12, 0, 0)}
+        timeScale={1}
+        paused={false}
+        fps={28}
+        satelliteCount={2500}
+        flightCount={320}
+        shipCount={320}
+        connectionStatus="replay"
+        tleSource="fallback"
+        qualityTier="medium"
+        autoDegraded={true}
+      />,
+    );
+    expect(degradedTopBar).toContain('GFX: medium!');
+
+    const degradedLayerPanel = renderToStaticMarkup(
+      <LayerPanelView
+        layers={{
+          satellites: true,
+          flights: true,
+          ships: true,
+          cables: true,
+          earthquakes: true,
+          clouds: true,
+        }}
+        counts={{
+          visibleSatellites: 2500,
+          totalSatellites: 2500,
+          visibleFlights: 320,
+          totalFlights: 320,
+          visibleShips: 320,
+          totalShips: 320,
+          cables: 15,
+          earthquakes: 10,
+        }}
+        filters={DEFAULT_ENTITY_FILTERS}
+        searchMatches={[]}
+        onToggleLayer={() => {}}
+        onSelectSatelliteGroup={() => {}}
+        onSetMinFlightAltitudeM={() => {}}
+        onSetSearchQuery={() => {}}
+        onResetFilters={() => {}}
+        qualityTier="medium"
+        qualityOverride="auto"
+        bloomEnabled={false}
+        effectiveDprCap={1.25}
+        autoDegraded={true}
+        onSetQualityOverride={() => {}}
+      />,
+    );
+    expect(degradedLayerPanel).toContain('RENDER QUALITY');
+    expect(degradedLayerPanel).toContain('AUTO-DEGRADED (MEDIUM)');
+    expect(degradedLayerPanel).toContain('BLOOM OFF');
+    expect(degradedLayerPanel).toContain('DPR &lt;= 1.25x');
+    expect(degradedLayerPanel).toContain('AUTO');
+    expect(degradedLayerPanel).toContain('HIGH');
+    expect(degradedLayerPanel).toContain('MED');
+    expect(degradedLayerPanel).toContain('LOW');
+  });
 });

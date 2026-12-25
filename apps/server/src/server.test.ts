@@ -542,4 +542,127 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(replayHealth.lastUpdated.flights).toBe(switchBackIso);
     expect(replayHealth.lastUpdated.ships).toBe(switchBackIso);
   });
+
+  it('enforces Phase 4 UAT hardening: 32-bit timer overflow cap, auto mode with live keys, hybrid replay toggle, /api/entities/index freshness header, and strict Origin validation', async () => {
+    // 1. Timer/interval env vars > 2^31 - 1 fall back to defaults instead of overflowing setInterval to 1 ms
+    expect(
+      loadConfig({
+        FLIGHT_BROADCAST_INTERVAL_MS: '2147483648',
+        SHIP_BROADCAST_INTERVAL_MS: '99999999999999999999',
+        CELESTRAK_MIN_INTERVAL_MS: '2147483648',
+        OPENSKY_MIN_INTERVAL_MS: '2147483648',
+        USGS_MIN_INTERVAL_MS: '2147483648',
+      }),
+    ).toMatchObject({
+      flightBroadcastIntervalMs: 10_000,
+      shipBroadcastIntervalMs: 5_000,
+      celestrakMinIntervalMs: 7_200_000,
+      openSkyMinIntervalMs: 10_000,
+      usgsMinIntervalMs: 300_000,
+    });
+
+    // 2. MERIDIAN_MODE=auto resolves to 'hybrid' when live credentials are configured, 'replay' otherwise
+    expect(loadConfig({ MERIDIAN_MODE: 'auto', AISSTREAM_API_KEY: 'test-ais-key' }).mode).toBe(
+      'hybrid',
+    );
+    expect(
+      loadConfig({
+        MERIDIAN_MODE: 'auto',
+        OPENSKY_USERNAME: 'pilot',
+        OPENSKY_PASSWORD: 'secret',
+      }).mode,
+    ).toBe('hybrid');
+    expect(loadConfig({ MERIDIAN_MODE: 'auto' }).mode).toBe('replay');
+
+    // 3. CORS origin allowlist canonicalizes casing and strips invalid entries like '*'
+    expect(
+      loadConfig({
+        MERIDIAN_CORS_ORIGINS: 'HTTPS://MERIDIAN.EXAMPLE.COM/, *, not-a-url, ftp://bad.host',
+      }).corsOrigins,
+    ).toEqual(['https://meridian.example.com']);
+
+    let nowMs = Date.UTC(2026, 11, 26, 4, 0, 0);
+    app = await buildServer({
+      config: {
+        mode: 'hybrid',
+        corsOrigins: ['HTTPS://MERIDIAN.EXAMPLE.COM'],
+      },
+      enableUpstream: false,
+      autoStartLoops: false,
+      now: () => nowMs,
+    });
+    await app.ready();
+
+    // 4. /api/entities/index X-Meridian-Updated-At stays pinned to actual telemetry freshness, not request wall clock
+    const idx1 = await app.inject({ method: 'GET', url: '/api/entities/index' });
+    expect(idx1.statusCode).toBe(200);
+    const updated1 = idx1.headers['x-meridian-updated-at'];
+    expect(updated1).toBe(new Date(nowMs).toISOString());
+
+    nowMs += 30_000;
+    const idx2 = await app.inject({ method: 'GET', url: '/api/entities/index' });
+    expect(idx2.headers['x-meridian-updated-at']).toBe(updated1);
+
+    // 5. /api/replay/status exposes serverMode matching /api/health and POST /api/replay/mode supports restoring 'hybrid'
+    const hybridStatus = (
+      await app.inject({ method: 'GET', url: '/api/replay/status' })
+    ).json<ReplayStatusResponse>();
+    expect(hybridStatus.serverMode).toBe('hybrid');
+
+    const toLive = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'live' },
+    });
+    expect(toLive.statusCode).toBe(200);
+    expect(toLive.json<ReplayStatusResponse>()).toMatchObject({
+      mode: 'live',
+      serverMode: 'live',
+      recording: true,
+    });
+
+    // In offline 'live' mode with zero updates, /api/entities/index omits fake X-Meridian-Updated-At
+    const emptyLiveIdx = await app.inject({ method: 'GET', url: '/api/entities/index' });
+    expect(emptyLiveIdx.statusCode).toBe(200);
+    expect(emptyLiveIdx.headers['x-meridian-updated-at']).toBeUndefined();
+
+    const backToHybrid = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid' },
+    });
+    expect(backToHybrid.statusCode).toBe(200);
+    expect(backToHybrid.json<ReplayStatusResponse>()).toMatchObject({
+      mode: 'replay',
+      serverMode: 'hybrid',
+      recording: true,
+    });
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>().mode,
+    ).toBe('hybrid');
+
+    // 6. Strict Origin validation rejects invalid loopback ports (>65535, :0) and empty Origin: "" while matching canonical custom origin
+    for (const badOrigin of [
+      'http://localhost:99999',
+      'http://127.0.0.1:99999',
+      'http://localhost:0',
+      '',
+    ]) {
+      const blocked = await app.inject({
+        method: 'POST',
+        url: '/api/replay/mode',
+        headers: { origin: badOrigin, 'content-type': 'application/json' },
+        payload: JSON.stringify({ mode: 'replay' }),
+      });
+      expect(blocked.statusCode, `Origin "${badOrigin}" should be rejected`).toBe(403);
+    }
+
+    const allowedCustom = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { origin: 'https://meridian.example.com', 'content-type': 'application/json' },
+      payload: JSON.stringify({ mode: 'replay' }),
+    });
+    expect(allowedCustom.statusCode).toBe(200);
+  });
 });

@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 const SCREENSHOT_DIR = resolve(process.cwd(), 'e2e-screenshots');
-const PHASE3_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-3.png');
+const PHASE4_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-4.png');
 
-test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2E smoke test', () => {
-  test('serves telemetry proxy, renders Earth + Satellites/Flights/Ships/Cables/Earthquakes, exercises LayerPanel, Lock-On Camera & 500 km Spatial Radar, and captures phase-3.png', async ({
+test.describe('Meridian Phase 1–4 full-stack browser & telemetry proxy E2E smoke test', () => {
+  test('serves telemetry proxy, renders Earth + all layers + Selective Bloom/Quality controls, exercises LayerPanel, Lock-On Camera & 500 km Spatial Radar, and captures phase-4.png', async ({
     page,
     request,
   }) => {
@@ -157,7 +157,15 @@ test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2
     await expect(page.getByTestId('radar-center-coords')).toContainText('25.03°N');
     await expect(page.getByTestId('radar-tab-all')).toContainText(/ALL [1-9]/);
 
-    // Allow WebGL frames to render cables + earthquake ripples + 500 km radar scan ring + ISS orbit
+    // 7. Phase 4 Selective Bloom & Render Quality controls (AC-17)
+    // Explicitly select HIGH to showcase Selective Bloom cleanly even under SwiftShader software WebGL
+    await expect(page.getByTestId('meridian-quality-section')).toBeVisible();
+    await page.getByTestId('quality-mode-high').click();
+    await expect(page.getByTestId('topbar-quality-tier')).toContainText(/GFX: HIGH/i);
+    await expect(page.getByTestId('quality-bloom-status')).toHaveText('BLOOM ON');
+    await expect(page.getByTestId('quality-dpr-cap')).toHaveText('DPR <= 2.00x');
+
+    // Allow WebGL frames to render Selective Bloom + cables + earthquake ripples + 500 km radar ring + ISS orbit
     await page.evaluate(
       () =>
         new Promise<void>((done) => {
@@ -165,7 +173,7 @@ test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2
         }),
     );
 
-    // 7. Verify composited WebGL canvas pixels are non-blank and non-uniform void background
+    // 8. Verify composited WebGL canvas pixels are non-blank and non-uniform void background
     const canvasPng = await canvas.screenshot();
     const pixelStats = await page.evaluate(async (pngBytes: number[]) => {
       const blob = new Blob([new Uint8Array(pngBytes)], { type: 'image/png' });
@@ -206,14 +214,32 @@ test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2
     expect(pixelStats.nonBlack).toBeGreaterThan(500);
     expect(pixelStats.nonBackground).toBeGreaterThan(500);
 
-    // Capture full Phase 3 HUD + WebGL Earth screenshot (cables, earthquakes, radar ring, LayerPanel, Inspector, RadarPanel)
+    // Capture full Phase 4 HUD + WebGL Earth screenshot (Selective Bloom, cables, earthquakes, radar ring, HUD)
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
-    await page.screenshot({ path: PHASE3_SCREENSHOT });
+    await page.screenshot({ path: PHASE4_SCREENSHOT });
+
+    // Exercise MED (Bloom OFF, DPR <= 1.25x), LOW (DPR <= 1.00x), and AUTO quality toggles
+    await page.getByTestId('quality-mode-medium').click();
+    await expect(page.getByTestId('quality-bloom-status')).toHaveText('BLOOM OFF');
+    await expect(page.getByTestId('quality-dpr-cap')).toHaveText('DPR <= 1.25x');
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => done()));
+        }),
+    );
+
+    await page.getByTestId('quality-mode-low').click();
+    await expect(page.getByTestId('quality-bloom-status')).toHaveText('BLOOM OFF');
+    await expect(page.getByTestId('quality-dpr-cap')).toHaveText('DPR <= 1.00x');
+
+    await page.getByTestId('quality-mode-auto').click();
+    await expect(page.getByTestId('quality-mode-auto')).toHaveAttribute('aria-pressed', 'true');
 
     await page.getByTestId('radar-clear-btn').click();
     await expect(page.getByTestId('radar-preset-taipei')).toBeVisible();
 
-    // 8. Exercise TimeScrubber controls (1000x -> Pause -> LIVE)
+    // 9. Exercise TimeScrubber controls (1000x -> Pause -> LIVE)
     const topBarMode = page.getByTestId('topbar-sim-mode');
     const topBarClock = page.getByTestId('topbar-utc-clock');
 
@@ -231,7 +257,7 @@ test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2
     await page.getByTestId('time-live-btn').click();
     await expect(topBarMode).toHaveText('LIVE');
 
-    // 9. Strict zero-error assertions across console, uncaught page errors, and network requests
+    // 10. Strict zero-error assertions across console, uncaught page errors, and network requests
     expect(consoleErrors, `Unexpected console.error: ${consoleErrors.join('; ')}`).toEqual([]);
     expect(pageErrors, `Unexpected pageerror: ${pageErrors.join('; ')}`).toEqual([]);
     expect(failedResponses, `Unexpected HTTP 4xx/5xx: ${failedResponses.join('; ')}`).toEqual([]);

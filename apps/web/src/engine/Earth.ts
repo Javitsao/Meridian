@@ -67,11 +67,23 @@ const DEFAULT_CLOUD_OPACITY = 0.48;
 /** Cloud layer super-rotation speed in radians per simulation millisecond (~1 rev per 6 days). */
 const CLOUD_ROTATION_RAD_PER_MS = (Math.PI * 2) / (6 * 86_400_000);
 
-function detectAvailableBundledTextures(): { day: boolean; night: boolean; clouds: boolean } {
+function detectAvailableBundledTextures(): {
+  day: boolean | string;
+  night: boolean | string;
+  clouds: boolean | string;
+} {
   if (typeof __MERIDIAN_TEXTURES__ !== 'undefined' && __MERIDIAN_TEXTURES__) {
     return __MERIDIAN_TEXTURES__;
   }
   return { day: false, night: false, clouds: false };
+}
+
+function resolveDetectedTexturePath(
+  detected: boolean | string,
+  defaultPath: string,
+): string | undefined {
+  if (typeof detected === 'string' && detected.length > 0) return detected;
+  return detected === true ? defaultPath : undefined;
 }
 
 export class Earth {
@@ -177,12 +189,15 @@ export class Earth {
 
     const detected = detectAvailableBundledTextures();
     const paths: EarthTexturePaths = {
-      day: options.texturePaths?.day ?? (detected.day ? '/textures/earth_day_4k.webp' : undefined),
+      day:
+        options.texturePaths?.day ??
+        resolveDetectedTexturePath(detected.day, '/textures/earth_day_4k.webp'),
       night:
-        options.texturePaths?.night ?? (detected.night ? '/textures/earth_night_4k.webp' : undefined),
+        options.texturePaths?.night ??
+        resolveDetectedTexturePath(detected.night, '/textures/earth_night_4k.webp'),
       clouds:
         options.texturePaths?.clouds ??
-        (detected.clouds ? '/textures/earth_clouds_4k.webp' : undefined),
+        resolveDetectedTexturePath(detected.clouds, '/textures/earth_clouds_4k.webp'),
     };
 
     if (!paths.day && !paths.night && !paths.clouds) {

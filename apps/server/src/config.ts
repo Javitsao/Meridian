@@ -30,15 +30,22 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3001;
 const DEFAULT_FLIGHT_BROADCAST_MS = 10_000;
 const DEFAULT_SHIP_BROADCAST_MS = 5_000;
+/** Node.js signed 32-bit timer limit; values above this overflow setInterval/setTimeout to 1 ms. */
+export const MAX_SAFE_TIMER_MS = 2_147_483_647;
 const DECIMAL_PORT_PATTERN = /^\d+$/;
 
-export function normalizeServerMode(raw: unknown): ServerMode {
+export function normalizeServerMode(
+  raw: unknown,
+  options?: { hasLiveCredentials?: boolean },
+): ServerMode {
   if (typeof raw !== 'string') return 'replay';
   const normalized = raw.trim().toLowerCase();
   if (normalized === 'live' || normalized === 'replay' || normalized === 'hybrid') {
     return normalized;
   }
-  // 'auto' (SPEC default) resolves to 'replay' when no live upstream collectors/keys are active.
+  if (normalized === 'auto') {
+    return options?.hasLiveCredentials ? 'hybrid' : 'replay';
+  }
   return 'replay';
 }
 
@@ -61,16 +68,22 @@ export function normalizePort(raw: unknown): number {
   return DEFAULT_PORT;
 }
 
-export function normalizePositiveInt(raw: unknown, fallback: number, min = 100): number {
+export function normalizePositiveInt(
+  raw: unknown,
+  fallback: number,
+  min = 100,
+  max = MAX_SAFE_TIMER_MS,
+): number {
+  const safeMax = Math.max(min, Math.min(max, MAX_SAFE_TIMER_MS));
   if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw <= 0) return fallback;
+    if (!Number.isFinite(raw) || raw <= 0 || raw > safeMax) return fallback;
     return Math.max(min, Math.floor(raw));
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (!DECIMAL_PORT_PATTERN.test(trimmed)) return fallback;
     const parsed = Number.parseInt(trimmed, 10);
-    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > safeMax) return fallback;
     return Math.max(min, parsed);
   }
   return fallback;
@@ -82,18 +95,35 @@ function normalizeOptionalString(raw: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function normalizeCorsOrigins(raw: unknown): string[] {
-  if (Array.isArray(raw)) {
-    return raw
-      .filter((item): item is string => typeof item === 'string')
-      .map((item) => item.trim().replace(/\/$/, ''))
-      .filter((item) => item.length > 0 && item !== 'null');
+function canonicalizeHttpOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.port === '0') return null;
+    if (parsed.origin === 'null') return null;
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  if (typeof raw !== 'string') return [];
-  return raw
-    .split(',')
-    .map((item) => item.trim().replace(/\/$/, ''))
-    .filter((item) => item.length > 0 && item !== 'null');
+}
+
+export function normalizeCorsOrigins(raw: unknown): string[] {
+  const candidates = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === 'string')
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+
+  const origins = new Set<string>();
+  for (const item of candidates) {
+    const canonical = canonicalizeHttpOrigin(item);
+    if (canonical) {
+      origins.add(canonical);
+    }
+  }
+  return Array.from(origins);
 }
 
 export function parseOpenSkyBbox(raw: unknown): BoundingBox | null {
@@ -137,22 +167,30 @@ export function normalizeServerConfig(
   base: ServerConfig,
 ): ServerConfig {
   const safe = overrides && typeof overrides === 'object' ? overrides : {};
+  const aisStreamApiKey =
+    safe.aisStreamApiKey !== undefined
+      ? normalizeOptionalString(safe.aisStreamApiKey)
+      : base.aisStreamApiKey;
+  const openSkyUsername =
+    safe.openSkyUsername !== undefined
+      ? normalizeOptionalString(safe.openSkyUsername)
+      : base.openSkyUsername;
+  const openSkyPassword =
+    safe.openSkyPassword !== undefined
+      ? normalizeOptionalString(safe.openSkyPassword)
+      : base.openSkyPassword;
+  const hasLiveCredentials = Boolean(aisStreamApiKey || (openSkyUsername && openSkyPassword));
+
   return {
     host: safe.host !== undefined ? normalizeHost(safe.host) : base.host,
     port: safe.port !== undefined ? normalizePort(safe.port) : base.port,
-    mode: safe.mode !== undefined ? normalizeServerMode(safe.mode) : base.mode,
-    aisStreamApiKey:
-      safe.aisStreamApiKey !== undefined
-        ? normalizeOptionalString(safe.aisStreamApiKey)
-        : base.aisStreamApiKey,
-    openSkyUsername:
-      safe.openSkyUsername !== undefined
-        ? normalizeOptionalString(safe.openSkyUsername)
-        : base.openSkyUsername,
-    openSkyPassword:
-      safe.openSkyPassword !== undefined
-        ? normalizeOptionalString(safe.openSkyPassword)
-        : base.openSkyPassword,
+    mode:
+      safe.mode !== undefined
+        ? normalizeServerMode(safe.mode, { hasLiveCredentials })
+        : base.mode,
+    aisStreamApiKey,
+    openSkyUsername,
+    openSkyPassword,
     openSkyBbox:
       safe.openSkyBbox !== undefined ? parseOpenSkyBbox(safe.openSkyBbox) : base.openSkyBbox,
     flightTtlMs:
@@ -192,13 +230,18 @@ export function normalizeServerConfig(
 
 export function loadConfig(env?: NodeJS.ProcessEnv | null): ServerConfig {
   const safeEnv = env ?? process.env;
+  const aisStreamApiKey = normalizeOptionalString(safeEnv.AISSTREAM_API_KEY);
+  const openSkyUsername = normalizeOptionalString(safeEnv.OPENSKY_USERNAME);
+  const openSkyPassword = normalizeOptionalString(safeEnv.OPENSKY_PASSWORD);
+  const hasLiveCredentials = Boolean(aisStreamApiKey || (openSkyUsername && openSkyPassword));
+
   return {
     host: normalizeHost(safeEnv.HOST),
     port: normalizePort(safeEnv.PORT),
-    mode: normalizeServerMode(safeEnv.MERIDIAN_MODE),
-    aisStreamApiKey: normalizeOptionalString(safeEnv.AISSTREAM_API_KEY),
-    openSkyUsername: normalizeOptionalString(safeEnv.OPENSKY_USERNAME),
-    openSkyPassword: normalizeOptionalString(safeEnv.OPENSKY_PASSWORD),
+    mode: normalizeServerMode(safeEnv.MERIDIAN_MODE, { hasLiveCredentials }),
+    aisStreamApiKey,
+    openSkyUsername,
+    openSkyPassword,
     openSkyBbox: parseOpenSkyBbox(safeEnv.OPENSKY_BBOX),
     flightTtlMs: normalizePositiveInt(safeEnv.FLIGHT_TTL_MS, DEFAULT_FLIGHT_TTL_MS, 50),
     shipTtlMs: normalizePositiveInt(safeEnv.SHIP_TTL_MS, DEFAULT_SHIP_TTL_MS, 50),
