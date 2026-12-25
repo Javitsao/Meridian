@@ -22,7 +22,9 @@ export interface InspectorViewProps {
   selectedSatellite: SatelliteTelemetry | null;
   selectedEntity?: EntityMetadata | null;
   orbitSampleCount: number;
+  isLocked?: boolean;
   onClear: () => void;
+  onToggleLock?: () => void;
   onQuickSelect?: (noradId: number) => void;
 }
 
@@ -30,13 +32,15 @@ export function InspectorView({
   selectedSatellite,
   selectedEntity = null,
   orbitSampleCount,
+  isLocked = false,
   onClear,
+  onToggleLock,
   onQuickSelect,
 }: InspectorViewProps) {
   if (!selectedSatellite && !selectedEntity) {
     return (
       <aside
-        className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
+        className="pointer-events-auto w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
         aria-label="Target Inspector"
         data-testid="meridian-inspector"
       >
@@ -46,8 +50,8 @@ export function InspectorView({
         </div>
 
         <p className="mt-2.5 leading-relaxed text-slate-400">
-          Click any satellite, flight, or ship on the globe to inspect live telemetry and orbital
-          predictions.
+          Click any satellite, flight, or ship on the globe to inspect live telemetry, orbital
+          predictions, or Lock-On tracking.
         </p>
 
         {onQuickSelect && (
@@ -72,6 +76,22 @@ export function InspectorView({
     );
   }
 
+  const lockButton = onToggleLock ? (
+    <button
+      type="button"
+      onClick={onToggleLock}
+      aria-pressed={isLocked}
+      data-testid="inspector-lock-btn"
+      className={`border px-1.5 py-0.5 text-[10px] font-semibold tracking-wider transition ${
+        isLocked
+          ? 'border-hud-amber bg-hud-amber/20 text-hud-amber'
+          : 'border-hud-accent/60 bg-hud-accent/10 text-hud-accent hover:bg-hud-accent/20'
+      }`}
+    >
+      {isLocked ? 'UNLOCK' : 'LOCK'}
+    </button>
+  ) : null;
+
   if (selectedEntity && !selectedSatellite) {
     const isFlight = selectedEntity.layer === 'flights';
     const speedKnots = selectedEntity.speed * 1.943844;
@@ -83,7 +103,7 @@ export function InspectorView({
 
     return (
       <aside
-        className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
+        className="pointer-events-auto w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
         aria-label="Target Inspector"
         data-testid="meridian-inspector"
       >
@@ -96,28 +116,41 @@ export function InspectorView({
               {isFlight ? 'FLIGHT TELEMETRY' : 'VESSEL TELEMETRY'}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onClear}
-            aria-label="Clear target selection"
-            data-testid="inspector-clear-btn"
-            className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
-          >
-            ESC
-          </button>
+          <div className="flex items-center gap-1.5">
+            {lockButton}
+            <button
+              type="button"
+              onClick={onClear}
+              aria-label="Clear target selection"
+              data-testid="inspector-clear-btn"
+              className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
+            >
+              ESC
+            </button>
+          </div>
         </div>
 
         <div className="mt-3 space-y-2.5 select-text">
-          <div>
-            <div className="text-[10px] tracking-widest text-slate-400">
-              {isFlight ? 'CALLSIGN' : 'VESSEL'}
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[10px] tracking-widest text-slate-400">
+                {isFlight ? 'CALLSIGN' : 'VESSEL'}
+              </div>
+              <div
+                className="mt-0.5 truncate text-sm font-semibold text-slate-100"
+                data-testid="inspector-name"
+              >
+                {selectedEntity.name || selectedEntity.callsign}
+              </div>
             </div>
-            <div
-              className="mt-0.5 truncate text-sm font-semibold text-slate-100"
-              data-testid="inspector-name"
-            >
-              {selectedEntity.name || selectedEntity.callsign}
-            </div>
+            {isLocked && (
+              <span
+                className="shrink-0 border border-hud-amber/60 bg-hud-amber/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-hud-amber"
+                data-testid="inspector-lock-status"
+              >
+                CAM LOCKED
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5 border-t border-hud-border/40 pt-2.5 tabular-nums">
@@ -179,7 +212,7 @@ export function InspectorView({
   const sat = selectedSatellite!;
   return (
     <aside
-      className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
+      className="pointer-events-auto w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
       aria-label="Target Inspector"
       data-testid="meridian-inspector"
     >
@@ -188,26 +221,39 @@ export function InspectorView({
           <span className="h-2 w-2 rounded-full bg-hud-amber" />
           <span className="font-semibold tracking-widest text-hud-accent">TARGET TELEMETRY</span>
         </div>
-        <button
-          type="button"
-          onClick={onClear}
-          aria-label="Clear target selection"
-          data-testid="inspector-clear-btn"
-          className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
-        >
-          ESC
-        </button>
+        <div className="flex items-center gap-1.5">
+          {lockButton}
+          <button
+            type="button"
+            onClick={onClear}
+            aria-label="Clear target selection"
+            data-testid="inspector-clear-btn"
+            className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
+          >
+            ESC
+          </button>
+        </div>
       </div>
 
       <div className="mt-3 space-y-2.5 select-text">
-        <div>
-          <div className="text-[10px] tracking-widest text-slate-400">NAME</div>
-          <div
-            className="mt-0.5 truncate text-sm font-semibold text-slate-100"
-            data-testid="inspector-name"
-          >
-            {sat.name}
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[10px] tracking-widest text-slate-400">NAME</div>
+            <div
+              className="mt-0.5 truncate text-sm font-semibold text-slate-100"
+              data-testid="inspector-name"
+            >
+              {sat.name}
+            </div>
           </div>
+          {isLocked && (
+            <span
+              className="shrink-0 border border-hud-amber/60 bg-hud-amber/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-widest text-hud-amber"
+              data-testid="inspector-lock-status"
+            >
+              CAM LOCKED
+            </span>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 border-t border-hud-border/40 pt-2.5 tabular-nums">
@@ -258,20 +304,25 @@ export function InspectorView({
 
 export interface InspectorProps {
   onQuickSelect?: (noradId: number) => void;
+  onToggleLock?: () => void;
 }
 
-export function Inspector({ onQuickSelect }: InspectorProps) {
+export function Inspector({ onQuickSelect, onToggleLock }: InspectorProps) {
   const selectedSatellite = useMeridianStore((s) => s.selectedSatellite);
   const selectedEntity = useMeridianStore((s) => s.selectedEntity);
   const orbitSampleCount = useMeridianStore((s) => s.orbitSampleCount);
+  const lockedTarget = useMeridianStore((s) => s.lockedTarget);
   const clearSelection = useMeridianStore((s) => s.clearSelection);
+  const toggleLockSelected = useMeridianStore((s) => s.toggleLockSelected);
 
   return (
     <InspectorView
       selectedSatellite={selectedSatellite}
       selectedEntity={selectedEntity}
       orbitSampleCount={orbitSampleCount}
+      isLocked={lockedTarget !== null}
       onClear={clearSelection}
+      onToggleLock={onToggleLock ?? toggleLockSelected}
       onQuickSelect={onQuickSelect}
     />
   );

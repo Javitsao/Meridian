@@ -1,6 +1,8 @@
 import {
   decodeTelemetryFrame,
   type DataSourceOrigin,
+  type EarthquakesResponse,
+  type EntityIndexResponse,
   type EntityMetadata,
   type ReplayMode,
   type ReplayStatusResponse,
@@ -272,6 +274,36 @@ export class TelemetryClient {
       if (!res.ok) return null;
       const body = (await res.json()) as EntityMetadata;
       return body && typeof body.entityId === 'number' ? body : null;
+    } catch {
+      return null;
+    }
+  }
+
+  public async fetchEarthquakes(): Promise<EarthquakesResponse | null> {
+    if (!this.fetchFn || this.disposed) return null;
+    try {
+      const res = await this.fetchFn(`${this.apiBaseUrl}/api/earthquakes`, {
+        signal: this.abortController?.signal,
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as Partial<EarthquakesResponse>;
+      if (!body || !Array.isArray(body.events)) return null;
+      return body as EarthquakesResponse;
+    } catch {
+      return null;
+    }
+  }
+
+  public async fetchEntityIndex(): Promise<EntityIndexResponse | null> {
+    if (!this.fetchFn || this.disposed) return null;
+    try {
+      const res = await this.fetchFn(`${this.apiBaseUrl}/api/entities/index`, {
+        signal: this.abortController?.signal,
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as Partial<EntityIndexResponse>;
+      if (!body || !Array.isArray(body.flights) || !Array.isArray(body.ships)) return null;
+      return body as EntityIndexResponse;
     } catch {
       return null;
     }

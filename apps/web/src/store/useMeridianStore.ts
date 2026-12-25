@@ -1,10 +1,19 @@
 import type {
   EntityMetadata,
+  LockedTarget,
+  RadarQueryResult,
   SatelliteTelemetry,
   ServerMode,
   TelemetryLayer,
 } from '@meridian/shared';
 import { create } from 'zustand';
+import {
+  DEFAULT_ENTITY_FILTERS,
+  hasActiveEntityFilters,
+  type EntityFilters,
+  type SearchMatchItem,
+} from '../utils/entityFilters';
+import type { RadarEntityHit, SpatialRadarOutput } from '../utils/spatialRadar';
 
 export type ConnectionStatus = 'offline' | 'connecting' | 'replay' | 'live';
 export type TleSourceStatus = 'loading' | 'bundled' | 'cache' | 'fallback' | 'live';
@@ -23,6 +32,12 @@ export interface SelectedEntityKey {
   entityId: number;
 }
 
+export interface VisibleLayerCounts {
+  satellites: number;
+  flights: number;
+  ships: number;
+}
+
 export interface MeridianState {
   fps: number;
   connectionStatus: ConnectionStatus;
@@ -31,15 +46,28 @@ export interface MeridianState {
   satelliteCount: number;
   flightCount: number;
   shipCount: number;
+  visibleSatelliteCount: number;
+  visibleFlightCount: number;
+  visibleShipCount: number;
+  cableCount: number;
+  earthquakeCount: number;
   simTimeMs: number;
   timeScale: number;
   paused: boolean;
   layers: LayerVisibility;
+  filters: EntityFilters;
+  searchMatches: SearchMatchItem[];
   selectedNoradId: number | null;
   selectedSatellite: SatelliteTelemetry | null;
   orbitSampleCount: number;
   selectedEntityKey: SelectedEntityKey | null;
   selectedEntity: EntityMetadata | null;
+  lockedTarget: LockedTarget | null;
+  radarArmed: boolean;
+  radarQuery: RadarQueryResult | null;
+  radarSatelliteHits: RadarEntityHit[];
+  radarFlightHits: RadarEntityHit[];
+  radarShipHits: RadarEntityHit[];
   setFps: (fps: number) => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
   setServerMode: (mode: ServerMode) => void;
@@ -47,6 +75,9 @@ export interface MeridianState {
   setSatelliteCount: (count: number) => void;
   setFlightCount: (count: number) => void;
   setShipCount: (count: number) => void;
+  setVisibleCounts: (counts: Partial<VisibleLayerCounts>) => void;
+  setCableCount: (count: number) => void;
+  setEarthquakeCount: (count: number) => void;
   setTimeScale: (scale: number) => void;
   setPaused: (paused: boolean) => void;
   togglePaused: () => void;
@@ -54,6 +85,12 @@ export interface MeridianState {
   advanceSimTime: (deltaRealMs: number) => void;
   resetToLiveTime: (nowMs?: number) => void;
   toggleLayer: (layer: keyof LayerVisibility) => void;
+  setLayerVisible: (layer: keyof LayerVisibility, visible: boolean) => void;
+  setSatelliteGroupFilter: (group: string) => void;
+  setMinFlightAltitudeM: (altitudeM: number) => void;
+  setSearchQuery: (query: string) => void;
+  resetFilters: () => void;
+  setSearchMatches: (matches: SearchMatchItem[]) => void;
   selectNoradId: (noradId: number | null) => void;
   setSelectedSatellite: (telemetry: SatelliteTelemetry | null) => void;
   setOrbitSampleCount: (count: number) => void;
@@ -64,6 +101,13 @@ export interface MeridianState {
   ) => void;
   setSelectedEntity: (metadata: EntityMetadata | null) => void;
   clearSelection: () => void;
+  lockTarget: (target: LockedTarget | null) => void;
+  unlockCamera: () => void;
+  toggleLockSelected: () => void;
+  setRadarArmed: (armed: boolean) => void;
+  toggleRadarArmed: () => void;
+  setRadarQueryOutput: (output: SpatialRadarOutput, disarm?: boolean) => void;
+  clearRadarQuery: () => void;
 }
 
 export const useMeridianStore = create<MeridianState>((set) => ({
@@ -74,6 +118,11 @@ export const useMeridianStore = create<MeridianState>((set) => ({
   satelliteCount: 0,
   flightCount: 0,
   shipCount: 0,
+  visibleSatelliteCount: 0,
+  visibleFlightCount: 0,
+  visibleShipCount: 0,
+  cableCount: 0,
+  earthquakeCount: 0,
   simTimeMs: Date.now(),
   timeScale: 1,
   paused: false,
@@ -85,22 +134,69 @@ export const useMeridianStore = create<MeridianState>((set) => ({
     earthquakes: true,
     clouds: true,
   },
+  filters: { ...DEFAULT_ENTITY_FILTERS },
+  searchMatches: [],
   selectedNoradId: null,
   selectedSatellite: null,
   orbitSampleCount: 0,
   selectedEntityKey: null,
   selectedEntity: null,
+  lockedTarget: null,
+  radarArmed: false,
+  radarQuery: null,
+  radarSatelliteHits: [],
+  radarFlightHits: [],
+  radarShipHits: [],
 
   setFps: (fps) => set({ fps: Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0 }),
   setConnectionStatus: (connectionStatus) => set({ connectionStatus }),
   setServerMode: (serverMode) => set({ serverMode }),
   setTleSource: (tleSource) => set({ tleSource }),
   setSatelliteCount: (satelliteCount) =>
-    set({ satelliteCount: Number.isFinite(satelliteCount) ? Math.max(0, satelliteCount) : 0 }),
+    set((state) => {
+      const safe = Number.isFinite(satelliteCount) ? Math.max(0, satelliteCount) : 0;
+      return {
+        satelliteCount: safe,
+        visibleSatelliteCount: hasActiveEntityFilters(state.filters)
+          ? Math.min(state.visibleSatelliteCount, safe)
+          : safe,
+      };
+    }),
   setFlightCount: (flightCount) =>
-    set({ flightCount: Number.isFinite(flightCount) ? Math.max(0, flightCount) : 0 }),
+    set((state) => {
+      const safe = Number.isFinite(flightCount) ? Math.max(0, flightCount) : 0;
+      return {
+        flightCount: safe,
+        visibleFlightCount: hasActiveEntityFilters(state.filters)
+          ? Math.min(state.visibleFlightCount, safe)
+          : safe,
+      };
+    }),
   setShipCount: (shipCount) =>
-    set({ shipCount: Number.isFinite(shipCount) ? Math.max(0, shipCount) : 0 }),
+    set((state) => {
+      const safe = Number.isFinite(shipCount) ? Math.max(0, shipCount) : 0;
+      return {
+        shipCount: safe,
+        visibleShipCount: hasActiveEntityFilters(state.filters)
+          ? Math.min(state.visibleShipCount, safe)
+          : safe,
+      };
+    }),
+  setVisibleCounts: (counts) =>
+    set((state) => ({
+      visibleSatelliteCount:
+        counts.satellites !== undefined
+          ? Math.max(0, counts.satellites)
+          : state.visibleSatelliteCount,
+      visibleFlightCount:
+        counts.flights !== undefined ? Math.max(0, counts.flights) : state.visibleFlightCount,
+      visibleShipCount:
+        counts.ships !== undefined ? Math.max(0, counts.ships) : state.visibleShipCount,
+    })),
+  setCableCount: (cableCount) =>
+    set({ cableCount: Number.isFinite(cableCount) ? Math.max(0, cableCount) : 0 }),
+  setEarthquakeCount: (earthquakeCount) =>
+    set({ earthquakeCount: Number.isFinite(earthquakeCount) ? Math.max(0, earthquakeCount) : 0 }),
   setTimeScale: (scale) =>
     set((state) => {
       if (!Number.isFinite(scale) || scale < 0) return state;
@@ -133,10 +229,66 @@ export const useMeridianStore = create<MeridianState>((set) => ({
         [layer]: !state.layers[layer],
       },
     })),
+  setLayerVisible: (layer, visible) =>
+    set((state) => {
+      if (state.layers[layer] === visible) return state;
+      return {
+        layers: {
+          ...state.layers,
+          [layer]: visible,
+        },
+      };
+    }),
+  setSatelliteGroupFilter: (group) =>
+    set((state) => {
+      const normalized = group.trim().toUpperCase() || 'ALL';
+      if (state.filters.satelliteGroup === normalized) return state;
+      return {
+        filters: {
+          ...state.filters,
+          satelliteGroup: normalized,
+        },
+      };
+    }),
+  setMinFlightAltitudeM: (altitudeM) =>
+    set((state) => {
+      const safeAlt = Number.isFinite(altitudeM) ? Math.max(0, Math.round(altitudeM)) : 0;
+      if (state.filters.minFlightAltitudeM === safeAlt) return state;
+      return {
+        filters: {
+          ...state.filters,
+          minFlightAltitudeM: safeAlt,
+        },
+      };
+    }),
+  setSearchQuery: (searchQuery) =>
+    set((state) => {
+      if (state.filters.searchQuery === searchQuery) return state;
+      return {
+        filters: {
+          ...state.filters,
+          searchQuery,
+        },
+      };
+    }),
+  resetFilters: () =>
+    set((state) => ({
+      filters: { ...DEFAULT_ENTITY_FILTERS },
+      visibleSatelliteCount: state.satelliteCount,
+      visibleFlightCount: state.flightCount,
+      visibleShipCount: state.shipCount,
+      searchMatches: [],
+    })),
+  setSearchMatches: (searchMatches) => set({ searchMatches }),
   selectNoradId: (noradId) =>
     set((state) => {
       if (noradId === null) {
-        return { selectedNoradId: null, selectedSatellite: null, orbitSampleCount: 0 };
+        return {
+          selectedNoradId: null,
+          selectedSatellite: null,
+          orbitSampleCount: 0,
+          lockedTarget: state.lockedTarget?.kind === 'satellite' ? null : state.lockedTarget,
+        };
       }
       if (state.selectedNoradId === noradId && state.selectedEntityKey === null) return state;
       return {
@@ -144,6 +296,7 @@ export const useMeridianStore = create<MeridianState>((set) => ({
         orbitSampleCount: 0,
         selectedEntityKey: null,
         selectedEntity: null,
+        lockedTarget: null,
       };
     }),
   setSelectedSatellite: (selectedSatellite) =>
@@ -151,8 +304,6 @@ export const useMeridianStore = create<MeridianState>((set) => ({
       if (selectedSatellite === null) {
         return { selectedSatellite: null };
       }
-      // Strictly ignore telemetry when no satellite is selected or when NORAD ID does not match.
-      // Prevents stale async Web Worker POSITIONS replies from resurrecting a cleared selection.
       if (state.selectedNoradId !== selectedSatellite.noradId) {
         return state;
       }
@@ -161,19 +312,23 @@ export const useMeridianStore = create<MeridianState>((set) => ({
   setOrbitSampleCount: (orbitSampleCount) =>
     set({ orbitSampleCount: Math.max(0, Math.floor(orbitSampleCount)) }),
   selectDynamicEntity: (layer, entityId, initialMetadata) =>
-    set({
-      selectedNoradId: null,
-      selectedSatellite: null,
-      orbitSampleCount: 0,
-      selectedEntityKey: { layer, entityId },
-      selectedEntity: initialMetadata,
+    set((state) => {
+      const sameSelected =
+        state.selectedEntityKey?.layer === layer && state.selectedEntityKey?.entityId === entityId;
+      return {
+        selectedNoradId: null,
+        selectedSatellite: null,
+        orbitSampleCount: 0,
+        selectedEntityKey: { layer, entityId },
+        selectedEntity: initialMetadata,
+        lockedTarget: sameSelected ? state.lockedTarget : null,
+      };
     }),
   setSelectedEntity: (metadata) =>
     set((state) => {
       if (metadata === null) {
-        return { selectedEntity: null, selectedEntityKey: null };
+        return { selectedEntity: null, selectedEntityKey: null, lockedTarget: null };
       }
-      // Ignore stale async metadata replies if selection changed or was cleared
       if (
         !state.selectedEntityKey ||
         state.selectedEntityKey.layer !== metadata.layer ||
@@ -190,5 +345,44 @@ export const useMeridianStore = create<MeridianState>((set) => ({
       orbitSampleCount: 0,
       selectedEntityKey: null,
       selectedEntity: null,
+      lockedTarget: null,
+    }),
+  lockTarget: (lockedTarget) => set({ lockedTarget }),
+  unlockCamera: () => set({ lockedTarget: null }),
+  toggleLockSelected: () =>
+    set((state) => {
+      if (state.lockedTarget !== null) {
+        return { lockedTarget: null };
+      }
+      if (state.selectedNoradId !== null) {
+        return { lockedTarget: { kind: 'satellite', noradId: state.selectedNoradId } };
+      }
+      if (state.selectedEntityKey !== null) {
+        return {
+          lockedTarget: {
+            kind: state.selectedEntityKey.layer,
+            entityId: state.selectedEntityKey.entityId,
+          },
+        };
+      }
+      return state;
+    }),
+  setRadarArmed: (radarArmed) => set({ radarArmed }),
+  toggleRadarArmed: () => set((state) => ({ radarArmed: !state.radarArmed })),
+  setRadarQueryOutput: (output, disarm = true) =>
+    set((state) => ({
+      radarQuery: output.result,
+      radarSatelliteHits: output.satelliteHits,
+      radarFlightHits: output.flightHits,
+      radarShipHits: output.shipHits,
+      radarArmed: disarm ? false : state.radarArmed,
+    })),
+  clearRadarQuery: () =>
+    set({
+      radarQuery: null,
+      radarSatelliteHits: [],
+      radarFlightHits: [],
+      radarShipHits: [],
+      radarArmed: false,
     }),
 }));

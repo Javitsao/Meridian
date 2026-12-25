@@ -49,6 +49,17 @@ export interface EntityMetadataResponse extends EntityMetadata {
   id: number;
 }
 
+export interface EntityIndexEntry {
+  entityId: number;
+  callsign: string;
+  name?: string;
+}
+
+export interface EntityIndexResponse {
+  flights: EntityIndexEntry[];
+  ships: EntityIndexEntry[];
+}
+
 export interface EarthquakesResponse {
   source: DataSourceOrigin;
   updatedAt: string;
@@ -126,6 +137,10 @@ export interface RadarQueryResult {
   flights: number[];
   ships: number[];
 }
+
+export type LockedTarget =
+  | { kind: 'satellite'; noradId: number }
+  | { kind: TelemetryLayer; entityId: number };
 
 export interface LayerCounts {
   satellites: number;

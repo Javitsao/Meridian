@@ -2,7 +2,10 @@ import type { SatelliteTelemetry } from '@meridian/shared';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useMeridianStore } from '../store/useMeridianStore';
+import { DEFAULT_ENTITY_FILTERS } from '../utils/entityFilters';
 import { Inspector, InspectorView } from './Inspector';
+import { LayerPanel, LayerPanelView } from './LayerPanel';
+import { RadarPanel, RadarPanelView } from './RadarPanel';
 import {
   TimeScrubber,
   TimeScrubberView,
@@ -234,5 +237,133 @@ describe('Phase 1 HUD Components (AC-07 & AC-08)', () => {
     expect(liveTopBarHtml).toContain('SAT: 2,500');
 
     clearInterval(interval);
+  });
+
+  it('renders Phase 3 LayerPanel (6 toggles, filters, search), RadarPanel (500 km hits), and Inspector LOCK controls (AC-14, AC-15, AC-16)', () => {
+    // Connected components mount cleanly
+    expect(renderToStaticMarkup(<LayerPanel />)).toContain('LAYERS &amp; FILTERS');
+    expect(
+      renderToStaticMarkup(<RadarPanel onTriggerScan={() => {}} onClearScan={() => {}} />),
+    ).toContain('SPATIAL RADAR');
+
+    // Inspector displays LOCK / UNLOCK & CAM LOCKED badge
+    const lockedInspectorHtml = renderToStaticMarkup(
+      <InspectorView
+        selectedSatellite={ISS_TELEMETRY}
+        orbitSampleCount={180}
+        isLocked={true}
+        onClear={() => {}}
+        onToggleLock={() => {}}
+      />,
+    );
+    expect(lockedInspectorHtml).toContain('UNLOCK');
+    expect(lockedInspectorHtml).toContain('CAM LOCKED');
+
+    // LayerPanel renders all 6 layer toggles, filtered counts, STARLINK, >= 10 km, and search hits
+    const layerHtml = renderToStaticMarkup(
+      <LayerPanelView
+        layers={{
+          satellites: true,
+          flights: true,
+          ships: false,
+          cables: true,
+          earthquakes: true,
+          clouds: true,
+        }}
+        counts={{
+          visibleSatellites: 142,
+          totalSatellites: 2500,
+          visibleFlights: 85,
+          totalFlights: 320,
+          visibleShips: 320,
+          totalShips: 320,
+          cables: 15,
+          earthquakes: 10,
+        }}
+        filters={{
+          ...DEFAULT_ENTITY_FILTERS,
+          satelliteGroup: 'STARLINK',
+          minFlightAltitudeM: 10_000,
+          searchQuery: 'EVA',
+        }}
+        searchMatches={[
+          { kind: 'flights', id: 0x899001, label: 'EVA101', detail: '11200 m' },
+        ]}
+        onToggleLayer={() => {}}
+        onSelectSatelliteGroup={() => {}}
+        onSetMinFlightAltitudeM={() => {}}
+        onSetSearchQuery={() => {}}
+        onResetFilters={() => {}}
+      />,
+    );
+    expect(layerHtml).toContain('Satellites');
+    expect(layerHtml).toContain('Flights');
+    expect(layerHtml).toContain('Ships');
+    expect(layerHtml).toContain('Cables');
+    expect(layerHtml).toContain('Earthquakes');
+    expect(layerHtml).toContain('Clouds');
+    expect(layerHtml).toContain('142/2,500');
+    expect(layerHtml).toContain('85/320');
+    expect(layerHtml).toContain('OFF');
+    expect(layerHtml).toContain('STARLINK');
+    expect(layerHtml).toContain('&gt;= 10 km');
+    expect(layerHtml).toContain('EVA101');
+    expect(layerHtml).toContain('RESET');
+
+    // RadarPanel renders active 500 km scan coordinates and matched contacts
+    const radarHtml = renderToStaticMarkup(
+      <RadarPanelView
+        radarArmed={false}
+        radarQuery={{
+          centerLat: 25.033,
+          centerLon: 121.5654,
+          radiusKm: 500,
+          satellites: [25544],
+          flights: [0x899001],
+          ships: [987_654_321],
+        }}
+        satelliteHits={[
+          {
+            id: 25544,
+            kind: 'satellite',
+            label: 'ISS (ZARYA)',
+            distanceKm: 185.2,
+            lat: 25.5,
+            lon: 121.8,
+          },
+        ]}
+        flightHits={[
+          {
+            id: 0x899001,
+            kind: 'flights',
+            label: 'EVA101',
+            distanceKm: 42.7,
+            lat: 25.1,
+            lon: 121.2,
+          },
+        ]}
+        shipHits={[
+          {
+            id: 987_654_321,
+            kind: 'ships',
+            label: 'EVER VOYAGER 102',
+            distanceKm: 210.4,
+            lat: 24.1,
+            lon: 119.8,
+          },
+        ]}
+        onToggleArm={() => {}}
+        onTriggerScan={() => {}}
+        onClearScan={() => {}}
+      />,
+    );
+    expect(radarHtml).toContain('R 500 km');
+    expect(radarHtml).toContain('ALL 3');
+    expect(radarHtml).toContain('FLT 1');
+    expect(radarHtml).toContain('SHP 1');
+    expect(radarHtml).toContain('SAT 1');
+    expect(radarHtml).toContain('ISS (ZARYA)');
+    expect(radarHtml).toContain('EVA101');
+    expect(radarHtml).toContain('EVER VOYAGER 102');
   });
 });

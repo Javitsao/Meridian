@@ -404,6 +404,10 @@ export class ReplayManager {
     return Array.from(this.latestPlayedEntities[layer].keys());
   }
 
+  public getAllEntityMetadata(layer: TelemetryLayer): EntityMetadata[] {
+    return Array.from(this.latestPlayedEntities[layer].values());
+  }
+
   public getStatus(): ReplayStatusResponse {
     const flights = this.getActiveBucket('flights');
     const ships = this.getActiveBucket('ships');

@@ -7,6 +7,7 @@ import {
   encodeTelemetryFrame,
   type BinaryEntityRecord,
   type EarthquakesResponse,
+  type EntityIndexResponse,
   type EntityMetadata,
   type EntityMetadataResponse,
   type HealthResponse,
@@ -53,16 +54,50 @@ export interface BuildServerOptions {
 const UINT32_CANONICAL_PATTERN = /^(0|[1-9]\d{0,9})$/;
 const MAX_WS_CLIENT_PAYLOAD_BYTES = 4096;
 const MAX_ERROR_MESSAGE_LENGTH = 256;
+const LOOPBACK_ORIGIN_PATTERN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
 
 const HTTP_STATUS_LABELS: Record<number, string> = {
   400: 'Bad Request',
+  403: 'Forbidden',
   404: 'Not Found',
+  405: 'Method Not Allowed',
   413: 'Payload Too Large',
   414: 'URI Too Long',
   415: 'Unsupported Media Type',
   426: 'Upgrade Required',
   500: 'Internal Server Error',
 };
+
+const KNOWN_ROUTE_ALLOWED_METHODS: ReadonlyArray<{
+  match: (pathname: string) => boolean;
+  allow: string;
+  hint?: string;
+}> = [
+  { match: (p) => p === '/', allow: 'GET' },
+  { match: (p) => p === '/api/health', allow: 'GET' },
+  { match: (p) => p === '/api/satellites/tle', allow: 'GET' },
+  { match: (p) => p === '/api/earthquakes', allow: 'GET' },
+  { match: (p) => p === '/api/entities/index', allow: 'GET' },
+  { match: (p) => /^\/api\/entities\/[^/]+\/[^/]+$/.test(p), allow: 'GET' },
+  { match: (p) => p === '/api/replay/status', allow: 'GET' },
+  {
+    match: (p) => p === '/api/replay/mode',
+    allow: 'POST',
+    hint: 'Use POST with "Content-Type: application/json" and body { "mode": "live" | "replay" }.',
+  },
+  { match: (p) => p === '/ws/telemetry', allow: 'GET' },
+];
+
+const UNSUPPORTED_MEDIA_TYPE_MESSAGE =
+  'Unsupported Content-Type. Set header "Content-Type: application/json" with body { "mode": "live" | "replay" }.';
+
+function isOriginAllowed(origin: string | undefined, extraAllowedOrigins: readonly string[]): boolean {
+  if (!origin) return true; // Same-origin / CLI / server-to-server requests without Origin header
+  const normalized = origin.trim().replace(/\/$/, '');
+  if (!normalized || normalized.toLowerCase() === 'null') return false;
+  if (LOOPBACK_ORIGIN_PATTERN.test(normalized)) return true;
+  return extraAllowedOrigins.includes(normalized);
+}
 
 function sanitizeErrorMessage(raw: unknown): string {
   const text = typeof raw === 'string' && raw.length > 0 ? raw : 'Request failed';
@@ -126,10 +161,33 @@ export async function buildServer(
   const startedAtMs = now();
   const app = Fastify({
     logger: safeOptions.logger ?? false,
+    routerOptions: {
+      ignoreTrailingSlash: true,
+    },
+    frameworkErrors: (err, _request, reply) => {
+      const code = (err as { code?: string }).code;
+      if (code === 'FST_ERR_MAX_PARAM_LENGTH') {
+        return sendApiError(
+          reply,
+          414,
+          'Path parameter exceeds maximum allowed length (100 characters).',
+        );
+      }
+      if (code === 'FST_ERR_BAD_URL') {
+        return sendApiError(reply, 400, 'Malformed URL path encoding.');
+      }
+      const statusCode =
+        typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : 500;
+      return sendApiError(reply, statusCode, err.message ?? 'Internal Server Error');
+    },
   });
 
   await app.register(cors, {
-    origin: true,
+    origin: (origin, callback) => {
+      callback(null, isOriginAllowed(origin, config.corsOrigins));
+    },
     exposedHeaders: ['X-Meridian-Source', 'X-Meridian-Updated-At'],
   });
   await app.register(websocket, {
@@ -152,7 +210,17 @@ export async function buildServer(
   });
 
   app.setErrorHandler((err, _request, reply) => {
-    const fastifyErr = err as { statusCode?: number; message?: string };
+    const fastifyErr = err as { statusCode?: number; code?: string; message?: string };
+    if (fastifyErr.code === 'FST_ERR_MAX_PARAM_LENGTH') {
+      return sendApiError(
+        reply,
+        414,
+        'Path parameter exceeds maximum allowed length (100 characters).',
+      );
+    }
+    if (fastifyErr.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE' || fastifyErr.statusCode === 415) {
+      return sendApiError(reply, 415, UNSUPPORTED_MEDIA_TYPE_MESSAGE);
+    }
     const statusCode =
       typeof fastifyErr.statusCode === 'number' &&
       fastifyErr.statusCode >= 400 &&
@@ -163,8 +231,27 @@ export async function buildServer(
   });
 
   app.setNotFoundHandler((request, reply) => {
+    const rawPath = request.url.split('?')[0] ?? '/';
+    const normalizedPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+    const knownRoute = KNOWN_ROUTE_ALLOWED_METHODS.find((r) => r.match(normalizedPath));
+    if (knownRoute && request.method.toUpperCase() !== knownRoute.allow) {
+      reply.header('Allow', knownRoute.allow);
+      const detail = knownRoute.hint
+        ? ` ${knownRoute.hint}`
+        : ` Allowed method: ${knownRoute.allow}.`;
+      return sendApiError(
+        reply,
+        405,
+        `Method ${request.method} not allowed for ${normalizedPath}.${detail}`,
+      );
+    }
+
     const safeUrl = sanitizeErrorMessage(request.url);
-    return sendApiError(reply, 404, `Route ${request.method}:${safeUrl} not found.`);
+    return sendApiError(
+      reply,
+      404,
+      `Route ${request.method}:${safeUrl} not found. See GET / for available endpoints.`,
+    );
   });
 
   const flightCache =
@@ -236,8 +323,8 @@ export async function buildServer(
       now,
     });
 
-  let lastFlightBroadcastIso: string | null = new Date(now()).toISOString();
-  let lastShipBroadcastIso: string | null = new Date(now()).toISOString();
+  let lastReplayFlightUpdateIso: string = new Date(now()).toISOString();
+  let lastReplayShipUpdateIso: string = new Date(now()).toISOString();
 
   const connectedClients = new Set<WsSocket>();
 
@@ -329,12 +416,21 @@ export async function buildServer(
   }
 
   function broadcastLayer(layer: TelemetryLayer): void {
-    const nowIso = new Date(now()).toISOString();
-    if (layer === 'flights') {
-      lastFlightBroadcastIso = nowIso;
-    } else {
-      lastShipBroadcastIso = nowIso;
+    const nowMs = now();
+    const cache = layer === 'flights' ? flightCache : shipCache;
+    const isUsingReplay =
+      activeServerMode === 'replay' ||
+      (activeServerMode === 'hybrid' && cache.activeCount(nowMs) === 0);
+
+    if (isUsingReplay) {
+      const nowIso = new Date(nowMs).toISOString();
+      if (layer === 'flights') {
+        lastReplayFlightUpdateIso = nowIso;
+      } else {
+        lastReplayShipUpdateIso = nowIso;
+      }
     }
+
     if (connectedClients.size === 0) return;
     const frameBuf = buildLayerBinaryFrame(layer, true);
     broadcastToAll(frameBuf);
@@ -351,10 +447,22 @@ export async function buildServer(
     endpoints: {
       health: '/api/health',
       satellitesTle: '/api/satellites/tle',
+      entityIndex: '/api/entities/index',
       entityMetadata: '/api/entities/:layer/:id',
       earthquakes: '/api/earthquakes',
       replayStatus: '/api/replay/status',
       replayMode: '/api/replay/mode',
+      websocket: '/ws/telemetry',
+    },
+    methods: {
+      health: 'GET',
+      satellitesTle: 'GET',
+      entityIndex: 'GET',
+      entityMetadata: 'GET',
+      earthquakes: 'GET',
+      replayStatus: 'GET',
+      replayMode: 'POST',
+      websocket: 'WS',
     },
   }));
 
@@ -371,10 +479,10 @@ export async function buildServer(
         satellites: tleSnap.updatedAt,
         flights: isLiveOnly
           ? openSky.getStatus().updatedAt
-          : (openSky.getStatus().updatedAt ?? lastFlightBroadcastIso),
+          : (openSky.getStatus().updatedAt ?? lastReplayFlightUpdateIso),
         ships: isLiveOnly
           ? aisStream.getStatus().updatedAt
-          : (aisStream.getStatus().updatedAt ?? lastShipBroadcastIso),
+          : (aisStream.getStatus().updatedAt ?? lastReplayShipUpdateIso),
         earthquakes: eqSnap.updatedAt,
       },
     };
@@ -387,6 +495,39 @@ export async function buildServer(
       .header('X-Meridian-Source', snap.source)
       .header('X-Meridian-Updated-At', snap.updatedAt);
     return snap.tleText;
+  });
+
+  app.get('/api/entities/index', async (_request, reply): Promise<EntityIndexResponse> => {
+    const nowMs = now();
+    const resolveLayerMeta = (layer: TelemetryLayer): EntityMetadata[] => {
+      const cache = layer === 'flights' ? flightCache : shipCache;
+      if (activeServerMode === 'replay') {
+        return replayManager.getAllEntityMetadata(layer);
+      }
+      const liveValues = cache.values(nowMs);
+      if (activeServerMode === 'hybrid' && liveValues.length === 0) {
+        return replayManager.getAllEntityMetadata(layer);
+      }
+      return liveValues;
+    };
+
+    const source = activeServerMode === 'live' ? 'live' : 'fallback';
+    reply
+      .header('X-Meridian-Source', source)
+      .header('X-Meridian-Updated-At', new Date(nowMs).toISOString());
+
+    return {
+      flights: resolveLayerMeta('flights').map((m) => ({
+        entityId: m.entityId,
+        callsign: m.callsign,
+        name: m.name,
+      })),
+      ships: resolveLayerMeta('ships').map((m) => ({
+        entityId: m.entityId,
+        callsign: m.callsign,
+        name: m.name,
+      })),
+    };
   });
 
   app.get<{ Params: { layer: string; id: string } }>(
@@ -402,7 +543,7 @@ export async function buildServer(
         return sendApiError(
           reply,
           400,
-          'Invalid entity ID. Expected canonical unsigned 32-bit decimal integer (0..4294967295).',
+          'Invalid entity ID. Expected canonical unsigned 32-bit decimal integer (0..4294967295). Look up active IDs via GET /api/entities/index.',
         );
       }
 
@@ -428,15 +569,23 @@ export async function buildServer(
       }
 
       if (!metadata) {
-        return sendApiError(reply, 404, `Entity ${entityId} not found in layer "${layer}".`);
+        return sendApiError(
+          reply,
+          404,
+          `Entity ${entityId} not found in layer "${layer}". Look up active IDs via GET /api/entities/index.`,
+        );
       }
 
       return metadata;
     },
   );
 
-  app.get('/api/earthquakes', async (): Promise<EarthquakesResponse> => {
-    return usgs.refresh();
+  app.get('/api/earthquakes', async (_request, reply): Promise<EarthquakesResponse> => {
+    const snap = await usgs.refresh();
+    reply
+      .header('X-Meridian-Source', snap.source)
+      .header('X-Meridian-Updated-At', snap.updatedAt);
+    return snap;
   });
 
   app.get('/api/replay/status', async (): Promise<ReplayStatusResponse> => {
@@ -444,21 +593,21 @@ export async function buildServer(
   });
 
   app.post<{ Body: { mode?: unknown } }>('/api/replay/mode', async (request, reply) => {
+    const originHeader = request.headers.origin;
+    if (originHeader && !isOriginAllowed(originHeader, config.corsOrigins)) {
+      return sendApiError(reply, 403, 'Cross-origin mode changes are forbidden for this Origin.');
+    }
+
     const contentType = String(request.headers['content-type'] ?? '').toLowerCase();
-    if (
-      typeof request.body === 'string' ||
-      (contentType.length > 0 && !contentType.includes('application/json'))
-    ) {
-      return sendApiError(
-        reply,
-        415,
-        'Unsupported Content-Type. Set header "Content-Type: application/json" with body { "mode": "live" | "replay" }.',
-      );
+    if (!contentType.includes('application/json')) {
+      return sendApiError(reply, 415, UNSUPPORTED_MEDIA_TYPE_MESSAGE);
     }
 
     const body = request.body;
     const requestedMode =
-      body && typeof body === 'object' ? (body as { mode?: unknown }).mode : undefined;
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { mode?: unknown }).mode
+        : undefined;
     if (requestedMode !== 'live' && requestedMode !== 'replay') {
       return sendApiError(
         reply,
@@ -471,6 +620,12 @@ export async function buildServer(
     activeServerMode = requestedMode;
     replayManager.setRecording(requestedMode === 'live');
     const updatedStatus = replayManager.setMode(requestedMode);
+
+    if (requestedMode === 'replay') {
+      const switchIso = new Date(now()).toISOString();
+      lastReplayFlightUpdateIso = switchIso;
+      lastReplayShipUpdateIso = switchIso;
+    }
 
     // Push immediate status & snapshot update when mode transitions
     if (modeChanged && connectedClients.size > 0) {
@@ -488,6 +643,7 @@ export async function buildServer(
     method: 'GET',
     url: '/ws/telemetry',
     handler: (_request, reply) => {
+      reply.header('Upgrade', 'websocket');
       return sendApiError(
         reply,
         426,

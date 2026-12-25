@@ -116,6 +116,44 @@ describe('TelemetryClient binary WebSocket & REST fallback', () => {
     expect(fallbackRes.source).toBe('fallback');
     expect(fallbackRes.tleText).toContain('25544');
 
+    // Fetches USGS earthquakes & entity search index cleanly
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({
+          source: 'fallback',
+          updatedAt: '2026-12-26T00:00:00.000Z',
+          events: [
+            {
+              id: 'eq-1',
+              lat: 23.81,
+              lon: 121.65,
+              depthKm: 18,
+              magnitude: 5.4,
+              place: 'Hualien',
+              timeMs: 1_766_700_000_000,
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({
+          flights: [{ entityId: 0x899001, callsign: 'EVA101', name: 'EVA101 Commercial' }],
+          ships: [{ entityId: 987_654_321, callsign: 'M654321', name: 'EVER VOYAGER 102' }],
+        }),
+      });
+
+    const eqRes = await client.fetchEarthquakes();
+    expect(eqRes?.events).toHaveLength(1);
+    const idxRes = await client.fetchEntityIndex();
+    expect(idxRes?.flights[0]?.callsign).toBe('EVA101');
+    expect(idxRes?.ships[0]?.entityId).toBe(987_654_321);
+
     client.dispose();
   });
 });

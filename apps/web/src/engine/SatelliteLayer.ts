@@ -1,5 +1,11 @@
-import { EARTH_RADIUS_SCENE } from '@meridian/shared';
+import { EARTH_RADIUS_SCENE, cartesianToLatLonAlt } from '@meridian/shared';
 import * as THREE from 'three';
+import {
+  DEFAULT_ENTITY_FILTERS,
+  matchesSatelliteFilter,
+  type EntityFilters,
+} from '../utils/entityFilters';
+import type { SatelliteRadarInput } from '../utils/spatialRadar';
 import type { SatelliteMeta } from '../workers/sgp4Propagator';
 
 const SATELLITE_VERT_SHADER = `
@@ -11,6 +17,11 @@ uniform float uPixelRatio;
 varying vec3 vColor;
 
 void main() {
+  if (aSize <= 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
   vColor = aColor;
   vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
   float dist = max(1.0, -mvPosition.z);
@@ -84,7 +95,10 @@ export class SatelliteLayer {
   private positions: Float32Array = new Float32Array(0);
   private colors: Float32Array = new Float32Array(0);
   private sizes: Float32Array = new Float32Array(0);
+  private visibleMask: Uint8Array = new Uint8Array(0);
+  private activeFilters: EntityFilters = { ...DEFAULT_ENTITY_FILTERS };
   private count = 0;
+  private visibleCount = 0;
   private selectedIndex: number | null = null;
   private disposed = false;
 
@@ -152,18 +166,96 @@ export class SatelliteLayer {
 
     this.colors = new Float32Array(n * 3);
     this.sizes = new Float32Array(n);
+    this.visibleMask = new Uint8Array(n);
+    let visible = 0;
 
     for (let i = 0; i < n; i++) {
       const meta = summaries[i]!;
       this.noradToIndex.set(meta.noradId, i);
+      const passes = matchesSatelliteFilter(meta, this.activeFilters);
+      this.visibleMask[i] = passes ? 1 : 0;
+      if (passes) visible += 1;
       this.applyVisualStyle(i, meta, false);
     }
+    this.visibleCount = visible;
 
     const geometry = this.points.geometry;
     geometry.setAttribute('aColor', new THREE.BufferAttribute(this.colors, 3));
     geometry.setAttribute('aSize', new THREE.BufferAttribute(this.sizes, 1));
     this.selectedIndex = null;
     this.clearOrbit();
+  }
+
+  /**
+   * Apply live group/search filters while maintaining <= 1 Points draw call.
+   * Hidden satellites get size 0 (clip-discarded in vertex shader) and are excluded from picking.
+   */
+  public applyFilters(filters: EntityFilters): number {
+    if (this.disposed) return 0;
+
+    this.activeFilters = { ...filters };
+    const n = this.catalog.length;
+    if (this.visibleMask.length !== n) {
+      this.visibleMask = new Uint8Array(n);
+    }
+
+    let visible = 0;
+    for (let i = 0; i < n; i++) {
+      const meta = this.catalog[i]!;
+      const passes = matchesSatelliteFilter(meta, this.activeFilters);
+      this.visibleMask[i] = passes ? 1 : 0;
+      if (passes) visible += 1;
+      this.applyVisualStyle(i, meta, i === this.selectedIndex);
+    }
+
+    this.visibleCount = visible;
+    this.markStyleAttributesDirty();
+    return visible;
+  }
+
+  public getVisibleCount(): number {
+    return this.visibleCount;
+  }
+
+  public getCatalog(): readonly SatelliteMeta[] {
+    return this.catalog;
+  }
+
+  public getVisibleNoradIds(): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < this.catalog.length; i++) {
+      if (this.visibleMask[i] === 1) {
+        ids.push(this.catalog[i]!.noradId);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Convert current propagated satellite 3D positions into sub-satellite geodetic
+   * records for Spatial Radar Haversine queries.
+   */
+  public getRadarInputs(): SatelliteRadarInput[] {
+    const out: SatelliteRadarInput[] = [];
+    const n = Math.min(this.count, this.catalog.length);
+    for (let i = 0; i < n; i++) {
+      const off = i * 3;
+      const x = this.positions[off]!;
+      const y = this.positions[off + 1]!;
+      const z = this.positions[off + 2]!;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const geo = cartesianToLatLonAlt(x, y, z, EARTH_RADIUS_SCENE);
+      const meta = this.catalog[i]!;
+      out.push({
+        noradId: meta.noradId,
+        name: meta.name,
+        group: meta.group,
+        lat: geo.lat,
+        lon: geo.lon,
+        altKm: geo.altKm,
+      });
+    }
+    return out;
   }
 
   public updatePositions(positions: Float32Array, count: number): void {
@@ -299,6 +391,7 @@ export class SatelliteLayer {
 
     const positions = this.positions;
     for (let i = 0; i < this.count; i++) {
+      if (this.visibleMask.length > i && this.visibleMask[i] === 0) continue;
       const offset = i * 3;
       const px = positions[offset]!;
       const py = positions[offset + 1]!;
@@ -364,7 +457,8 @@ export class SatelliteLayer {
     this.colors[offset] = color.r;
     this.colors[offset + 1] = color.g;
     this.colors[offset + 2] = color.b;
-    this.sizes[index] = selected ? 11.5 : getBaseSizeForGroup(meta.group);
+    const isVisible = this.visibleMask.length <= index || this.visibleMask[index] === 1;
+    this.sizes[index] = !isVisible ? 0 : selected ? 11.5 : getBaseSizeForGroup(meta.group);
   }
 
   private markStyleAttributesDirty(): void {

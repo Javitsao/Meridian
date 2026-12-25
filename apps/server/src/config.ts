@@ -23,6 +23,7 @@ export interface ServerConfig {
   flightBroadcastIntervalMs: number;
   shipBroadcastIntervalMs: number;
   cacheDir?: string;
+  corsOrigins: string[];
 }
 
 const DEFAULT_HOST = '127.0.0.1';
@@ -79,6 +80,20 @@ function normalizeOptionalString(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function normalizeCorsOrigins(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim().replace(/\/$/, ''))
+      .filter((item) => item.length > 0 && item !== 'null');
+  }
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((item) => item.trim().replace(/\/$/, ''))
+    .filter((item) => item.length > 0 && item !== 'null');
 }
 
 export function parseOpenSkyBbox(raw: unknown): BoundingBox | null {
@@ -170,6 +185,8 @@ export function normalizeServerConfig(
         : base.shipBroadcastIntervalMs,
     cacheDir:
       safe.cacheDir !== undefined ? normalizeOptionalString(safe.cacheDir) : base.cacheDir,
+    corsOrigins:
+      safe.corsOrigins !== undefined ? normalizeCorsOrigins(safe.corsOrigins) : base.corsOrigins,
   };
 }
 
@@ -211,5 +228,6 @@ export function loadConfig(env?: NodeJS.ProcessEnv | null): ServerConfig {
       50,
     ),
     cacheDir: normalizeOptionalString(safeEnv.MERIDIAN_CACHE_DIR),
+    corsOrigins: normalizeCorsOrigins(safeEnv.MERIDIAN_CORS_ORIGINS),
   };
 }

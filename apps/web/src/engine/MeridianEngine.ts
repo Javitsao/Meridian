@@ -1,6 +1,8 @@
 import {
+  DEFAULT_RADAR_RADIUS_KM,
   EARTH_RADIUS_SCENE,
   type BinaryEntityRecord,
+  type EarthquakeEvent,
   type EntityMetadata,
   type TelemetryFrame,
   type TelemetryLayer,
@@ -8,33 +10,46 @@ import {
 } from '@meridian/shared';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  FALLBACK_SUBMARINE_CABLES_GEOJSON,
+  type SubmarineCableFeatureCollection,
+} from '../data/fallbackCables';
+import { createFallbackEarthquakes } from '../data/fallbackEarthquakes';
 import { FALLBACK_TLE_TEXT } from '../data/fallbackTle';
 import { TelemetryClient, type TelemetryClientOptions } from '../network/TelemetryClient';
 import { useMeridianStore } from '../store/useMeridianStore';
+import {
+  matchesFlightFilter,
+  matchesShipFilter,
+  type EntityFilters,
+  type SearchMatchItem,
+} from '../utils/entityFilters';
+import {
+  executeSpatialRadarQuery,
+  intersectScreenPointWithEarth,
+  type RadarHitKind,
+  type SpatialRadarOutput,
+} from '../utils/spatialRadar';
 import {
   createPropagatorWorkerHandler,
   type PropagatorWorkerRequest,
   type PropagatorWorkerResponse,
 } from '../workers/propagator.worker';
+import { CameraController, type ControlsLike, type LockedTarget } from './CameraController';
 import { Earth, type EarthOptions } from './Earth';
 import { FlightLayer } from './FlightLayer';
+import { RadarLayer } from './RadarLayer';
 import { SatelliteLayer } from './SatelliteLayer';
 import { ShipLayer } from './ShipLayer';
+import { StaticLayers } from './StaticLayers';
+
+export type { ControlsLike, LockedTarget };
 
 export interface RendererLike {
   domElement: HTMLCanvasElement;
   setPixelRatio(ratio: number): void;
   setSize(width: number, height: number, updateStyle?: boolean): void;
   render(scene: THREE.Scene, camera: THREE.Camera): void;
-  dispose(): void;
-}
-
-export interface ControlsLike {
-  enableDamping: boolean;
-  dampingFactor: number;
-  minDistance: number;
-  maxDistance: number;
-  update(): void;
   dispose(): void;
 }
 
@@ -63,6 +78,12 @@ export interface MeridianEngineOptions {
   tleText?: string;
   /** URL for bundled TLE catalog (defaults to '/data/satellites.tle'). */
   tleUrl?: string;
+  /** Optional inline submarine cables GeoJSON (skips fetch when provided). */
+  cablesGeoJson?: SubmarineCableFeatureCollection;
+  /** URL for bundled submarine cables GeoJSON (defaults to '/data/submarine_cables.geojson'). */
+  cablesUrl?: string;
+  /** Optional inline earthquake events (skips fetch when provided). */
+  earthquakes?: readonly EarthquakeEvent[];
   /** Optional Earth configuration overrides. */
   earthOptions?: EarthOptions;
 }
@@ -73,6 +94,8 @@ export const DEFAULT_CAMERA_DISTANCE = EARTH_RADIUS_SCENE * 3;
 const CLICK_DRAG_TOLERANCE_PX = 5;
 const ORBIT_REFRESH_SIM_DELTA_MS = 10 * 60_000;
 const HUD_CLOCK_SYNC_INTERVAL_MS = 250;
+const RADAR_REFRESH_INTERVAL_MS = 500;
+const MAX_SEARCH_MATCHES = 18;
 
 /**
  * Fallback in-process worker adapter used when Web Workers are unavailable
@@ -140,15 +163,18 @@ function buildFallbackEntityMetadata(
   layer: TelemetryLayer,
   record: BinaryEntityRecord,
   timestampMs: number,
+  label?: { callsign?: string; name?: string },
 ): EntityMetadata {
   return {
     id: record.entityId,
     entityId: record.entityId,
     layer,
     callsign:
-      layer === 'flights'
+      label?.callsign ??
+      (layer === 'flights'
         ? `ICAO-${record.entityId.toString(16).toUpperCase().padStart(6, '0')}`
-        : `MMSI-${record.entityId}`,
+        : `MMSI-${record.entityId}`),
+    name: label?.name,
     category: layer === 'flights' ? 'Aircraft' : 'Vessel',
     lat: record.lat,
     lon: record.lon,
@@ -164,16 +190,19 @@ export class MeridianEngine {
   public readonly camera: THREE.PerspectiveCamera;
   public readonly renderer: RendererLike;
   public readonly controls: ControlsLike;
+  public readonly cameraController: CameraController;
   public readonly earth: Earth;
   public readonly satellites: SatelliteLayer;
   public readonly flights: FlightLayer;
   public readonly ships: ShipLayer;
+  public readonly staticLayers: StaticLayers;
+  public readonly radarLayer: RadarLayer;
   public readonly telemetryClient: TelemetryClient | null;
 
   private readonly container: HTMLElement;
   private readonly starfield: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
   private readonly worker: SatelliteWorkerLike;
-  private readonly tleAbortController: AbortController | null;
+  private readonly abortController: AbortController | null;
   private readonly onFpsSample?: (fps: number) => void;
   private readonly onFrameDelta?: (deltaMs: number) => void;
 
@@ -189,11 +218,15 @@ export class MeridianEngine {
   private lastFlushedSimTimeMs: number;
   private renderClockMs = 0;
   private hudSyncAccumRealMs = 0;
+  private radarRefreshAccumMs = 0;
   private lastPropagatedSimTimeMs = Number.NaN;
   private lastOrbitPredictedSimTimeMs = Number.NaN;
   private syncedSelectedNoradId: number | null = null;
+  private appliedFiltersRef: EntityFilters | null = null;
 
   private pointerDownPos: { x: number; y: number; button: number } | null = null;
+  private readonly tmpTargetPos = new THREE.Vector3();
+  private readonly tmpTargetForward = new THREE.Vector3();
 
   private readonly handleResize = (): void => {
     if (this.disposed) return;
@@ -229,8 +262,8 @@ export class MeridianEngine {
   };
 
   /**
-   * Click-only picking handler: verifies pointer movement <= 5px so dragging
-   * OrbitControls never triggers spurious selections, and never runs on pointermove.
+   * Click-only picking & Spatial Radar handler: verifies pointer movement <= 5px so
+   * dragging OrbitControls never triggers spurious selections, and never runs on pointermove.
    */
   private readonly handlePointerUp = (event: Event): void => {
     if (this.disposed || !this.pointerDownPos) return;
@@ -257,6 +290,18 @@ export class MeridianEngine {
     const localY = pointer.clientY - rect.top;
     const width = Math.max(1, rect.width || this.container.clientWidth);
     const height = Math.max(1, rect.height || this.container.clientHeight);
+
+    // Spatial Radar trigger: Shift+Click, Alt+Click, or Armed Radar Scan mode
+    const store = useMeridianStore.getState();
+    if (pointer.shiftKey || pointer.altKey || store.radarArmed) {
+      const surfaceHit = intersectScreenPointWithEarth(localX, localY, width, height, this.camera);
+      if (surfaceHit) {
+        this.triggerRadarQuery(surfaceHit.lat, surfaceHit.lon, DEFAULT_RADAR_RADIUS_KM);
+      } else if (store.radarArmed) {
+        store.setRadarArmed(false);
+      }
+      return;
+    }
 
     const satHit = this.satellites.pickAtScreenPoint(localX, localY, width, height, this.camera, 16);
     const flightHit = this.flights.pickAtScreenPoint(localX, localY, width, height, this.camera, 14);
@@ -309,9 +354,10 @@ export class MeridianEngine {
       case 'CATALOG_LOADED': {
         this.catalogLoaded = true;
         this.satellites.setCatalog(msg.summaries);
-        useMeridianStore.getState().setSatelliteCount(msg.count);
-
         const state = useMeridianStore.getState();
+        state.setSatelliteCount(msg.count);
+        this.applyFiltersToLayers(state.filters);
+
         if (state.selectedNoradId !== null) {
           this.syncSelectionFromStore(state.selectedNoradId, state.simTimeMs);
         }
@@ -355,6 +401,7 @@ export class MeridianEngine {
     const store = useMeridianStore.getState();
     store.setServerMode(status.mode);
     store.setConnectionStatus(status.mode === 'replay' ? 'replay' : 'live');
+    void this.syncEntityIndex();
   };
 
   private readonly handleTelemetryConnectionChange = (
@@ -368,6 +415,8 @@ export class MeridianEngine {
       store.setConnectionStatus('connecting');
     } else {
       store.setConnectionStatus(store.serverMode === 'replay' ? 'replay' : 'live');
+      void this.syncEntityIndex();
+      void this.syncEarthquakes();
     }
   };
 
@@ -378,7 +427,8 @@ export class MeridianEngine {
 
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
-    const initialSimTimeMs = useMeridianStore.getState().simTimeMs;
+    const initialStore = useMeridianStore.getState();
+    const initialSimTimeMs = initialStore.simTimeMs;
     this.internalSimTimeMs = initialSimTimeMs;
     this.lastFlushedSimTimeMs = initialSimTimeMs;
     this.renderClockMs = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -416,6 +466,8 @@ export class MeridianEngine {
     this.controls.minDistance = EARTH_RADIUS_SCENE * 1.15;
     this.controls.maxDistance = EARTH_RADIUS_SCENE * 8;
 
+    this.cameraController = new CameraController(this.camera, this.controls);
+
     this.starfield = createStarfieldBackground();
     this.scene.add(this.starfield);
 
@@ -424,6 +476,17 @@ export class MeridianEngine {
       ...options.earthOptions,
     });
     this.scene.add(this.earth.group);
+
+    this.staticLayers = new StaticLayers({
+      cablesGeoJson: options.cablesGeoJson ?? FALLBACK_SUBMARINE_CABLES_GEOJSON,
+      earthquakes: options.earthquakes ?? createFallbackEarthquakes(initialSimTimeMs),
+    });
+    this.scene.add(this.staticLayers.group);
+    initialStore.setCableCount(this.staticLayers.getCableCount());
+    initialStore.setEarthquakeCount(this.staticLayers.getEarthquakeCount());
+
+    this.radarLayer = new RadarLayer();
+    this.scene.add(this.radarLayer.group);
 
     this.satellites = new SatelliteLayer(dpr);
     this.scene.add(this.satellites.group);
@@ -462,8 +525,16 @@ export class MeridianEngine {
       this.propagationInFlight = false;
     };
 
-    this.tleAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
     this.loadTleCatalog(options.tleText, options.tleUrl ?? '/data/satellites.tle');
+    if (!options.cablesGeoJson) {
+      this.loadSubmarineCables(options.cablesUrl ?? '/data/submarine_cables.geojson');
+    }
+    if (!options.earthquakes && this.telemetryClient) {
+      void this.syncEarthquakes();
+    }
+
+    this.applyFiltersToLayers(initialStore.filters);
 
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', this.handleResize);
@@ -510,7 +581,7 @@ export class MeridianEngine {
       return;
     }
 
-    const signal = this.tleAbortController?.signal;
+    const signal = this.abortController?.signal;
     fetch(tleUrl, { signal })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -529,6 +600,129 @@ export class MeridianEngine {
       });
   }
 
+  private loadSubmarineCables(cablesUrl: string): void {
+    if (typeof fetch !== 'function' || typeof window === 'undefined') return;
+    const signal = this.abortController?.signal;
+    fetch(cablesUrl, { signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<SubmarineCableFeatureCollection>;
+      })
+      .then((geojson) => {
+        if (this.disposed || !geojson || !Array.isArray(geojson.features)) return;
+        this.staticLayers.setCables(geojson);
+        useMeridianStore.getState().setCableCount(this.staticLayers.getCableCount());
+      })
+      .catch(() => {
+        // Gracefully retain bundled FALLBACK_SUBMARINE_CABLES_GEOJSON
+      });
+  }
+
+  private async syncEarthquakes(): Promise<void> {
+    if (!this.telemetryClient || this.disposed) return;
+    const res = await this.telemetryClient.fetchEarthquakes();
+    if (this.disposed || !res || res.events.length === 0) return;
+    this.staticLayers.setEarthquakes(res.events);
+    useMeridianStore.getState().setEarthquakeCount(this.staticLayers.getEarthquakeCount());
+  }
+
+  private async syncEntityIndex(): Promise<void> {
+    if (!this.telemetryClient || this.disposed) return;
+    const index = await this.telemetryClient.fetchEntityIndex();
+    if (this.disposed || !index) return;
+    this.flights.setEntityLabels(index.flights);
+    this.ships.setEntityLabels(index.ships);
+    this.applyFiltersToLayers(useMeridianStore.getState().filters);
+  }
+
+  private applyFiltersToLayers(filters: EntityFilters): void {
+    this.appliedFiltersRef = filters;
+
+    const visibleSatellites = this.satellites.applyFilters(filters);
+    const visibleFlights = this.flights.setFilterPredicate((rec, label) =>
+      matchesFlightFilter(rec, label, filters),
+    );
+    const visibleShips = this.ships.setFilterPredicate((rec, label) =>
+      matchesShipFilter(rec, label, filters),
+    );
+
+    const store = useMeridianStore.getState();
+    store.setVisibleCounts({
+      satellites: visibleSatellites,
+      flights: visibleFlights,
+      ships: visibleShips,
+    });
+
+    const query = filters.searchQuery.trim();
+    if (query.length === 0) {
+      if (store.searchMatches.length > 0) {
+        store.setSearchMatches([]);
+      }
+      return;
+    }
+
+    const satMatches: SearchMatchItem[] = [];
+    for (const noradId of this.satellites.getVisibleNoradIds()) {
+      if (satMatches.length >= MAX_SEARCH_MATCHES) break;
+      const idx = this.satellites.getIndexByNoradId(noradId);
+      const meta = idx !== undefined ? this.satellites.getSatelliteMeta(idx) : undefined;
+      if (meta) {
+        satMatches.push({
+          kind: 'satellite',
+          id: meta.noradId,
+          label: meta.name,
+          detail: `${meta.noradId}`,
+        });
+      }
+    }
+
+    const flightMatches: SearchMatchItem[] = [];
+    for (const entityId of this.flights.getVisibleEntityIds()) {
+      if (flightMatches.length >= MAX_SEARCH_MATCHES) break;
+      const rec = this.flights.getEntityRecord(entityId);
+      const label = this.flights.getEntityLabel(entityId);
+      const hex = entityId.toString(16).toUpperCase().padStart(6, '0');
+      flightMatches.push({
+        kind: 'flights',
+        id: entityId,
+        label: label?.callsign || label?.name || `ICAO-${hex}`,
+        detail: rec ? `${Math.round(rec.alt)} m` : hex,
+      });
+    }
+
+    const shipMatches: SearchMatchItem[] = [];
+    for (const entityId of this.ships.getVisibleEntityIds()) {
+      if (shipMatches.length >= MAX_SEARCH_MATCHES) break;
+      const label = this.ships.getEntityLabel(entityId);
+      shipMatches.push({
+        kind: 'ships',
+        id: entityId,
+        label: label?.name || label?.callsign || `MMSI-${entityId}`,
+        detail: String(entityId),
+      });
+    }
+
+    // Interleave balanced quotas across satellites, flights, and ships so broad queries
+    // surface matches from every layer instead of satellites crowding out flights/ships.
+    const perLayerQuota = Math.floor(MAX_SEARCH_MATCHES / 3);
+    const matches: SearchMatchItem[] = [
+      ...satMatches.slice(0, perLayerQuota),
+      ...flightMatches.slice(0, perLayerQuota),
+      ...shipMatches.slice(0, perLayerQuota),
+    ];
+    const overflow = [
+      ...satMatches.slice(perLayerQuota),
+      ...flightMatches.slice(perLayerQuota),
+      ...shipMatches.slice(perLayerQuota),
+    ];
+    for (const item of overflow) {
+      if (matches.length >= MAX_SEARCH_MATCHES) break;
+      matches.push(item);
+    }
+
+    store.setSearchMatches(matches);
+  }
+
   /**
    * Push a decoded binary TelemetryFrame into FlightLayer or ShipLayer and sync counts.
    */
@@ -542,9 +736,15 @@ export class MeridianEngine {
     if (frame.layer === 'flights') {
       this.flights.pushFrame(frame, receiveTimeMs);
       store.setFlightCount(frame.entities.length);
+      store.setVisibleCounts({ flights: this.flights.getActiveCount() });
     } else if (frame.layer === 'ships') {
       this.ships.pushFrame(frame, receiveTimeMs);
       store.setShipCount(frame.entities.length);
+      store.setVisibleCounts({ ships: this.ships.getActiveCount() });
+    }
+
+    if (store.filters.searchQuery.trim().length > 0) {
+      this.applyFiltersToLayers(store.filters);
     }
 
     // Refresh coordinates of currently selected dynamic entity if included in this snapshot
@@ -564,6 +764,98 @@ export class MeridianEngine {
         });
       }
     }
+  }
+
+  /**
+   * Execute a 500 km (or custom radius) Spatial Radar Query centered at `(lat, lon)`,
+   * draw the geodesic surface scan ring, and publish results to `useMeridianStore`.
+   */
+  public triggerRadarQuery(
+    centerLat: number,
+    centerLon: number,
+    radiusKm: number = DEFAULT_RADAR_RADIUS_KM,
+  ): SpatialRadarOutput {
+    this.radarLayer.setScan(centerLat, centerLon, radiusKm);
+    this.radarRefreshAccumMs = 0;
+    const output = this.computeRadarSnapshot(centerLat, centerLon, radiusKm);
+    useMeridianStore.getState().setRadarQueryOutput(output);
+    return output;
+  }
+
+  private computeRadarSnapshot(
+    centerLat: number,
+    centerLon: number,
+    radiusKm: number,
+  ): SpatialRadarOutput {
+    return executeSpatialRadarQuery({
+      centerLat,
+      centerLon,
+      radiusKm,
+      satellites: this.satellites.getRadarInputs(),
+      flights: this.flights.getRadarInputs(),
+      ships: this.ships.getRadarInputs(),
+    });
+  }
+
+  public clearRadarQuery(): void {
+    if (this.disposed) return;
+    this.radarLayer.clearScan();
+    useMeridianStore.getState().clearRadarQuery();
+  }
+
+  /**
+   * Lock the camera onto the currently selected satellite, flight, or ship.
+   */
+  public lockSelectedTarget(): boolean {
+    if (this.disposed) return false;
+    const store = useMeridianStore.getState();
+    let target: LockedTarget | null = null;
+    if (store.selectedNoradId !== null) {
+      target = { kind: 'satellite', noradId: store.selectedNoradId };
+    } else if (store.selectedEntityKey !== null) {
+      target = {
+        kind: store.selectedEntityKey.layer,
+        entityId: store.selectedEntityKey.entityId,
+      };
+    }
+    if (!target) return false;
+
+    store.lockTarget(target);
+    this.cameraController.lock(target);
+    return true;
+  }
+
+  public unlockCamera(): void {
+    if (this.disposed) return;
+    this.cameraController.unlock();
+    useMeridianStore.getState().unlockCamera();
+  }
+
+  public toggleLockSelected(): boolean {
+    if (this.disposed) return false;
+    if (useMeridianStore.getState().lockedTarget !== null || this.cameraController.isLocked()) {
+      this.unlockCamera();
+      return false;
+    }
+    return this.lockSelectedTarget();
+  }
+
+  private resolveLockedTargetPose(
+    target: LockedTarget,
+  ): { position: THREE.Vector3; forward: THREE.Vector3 | null } | null {
+    if (target.kind === 'satellite') {
+      const idx = this.satellites.getIndexByNoradId(target.noradId);
+      if (idx === undefined) return null;
+      const pos = this.satellites.getSatellitePosition(idx, this.tmpTargetPos);
+      if (!pos) return null;
+      return { position: pos, forward: null };
+    }
+
+    const layer = target.kind === 'flights' ? this.flights : this.ships;
+    const pos = layer.getEntityPosition(target.entityId, this.tmpTargetPos);
+    if (!pos) return null;
+    const forward = layer.getEntityForward(target.entityId, this.tmpTargetForward);
+    return { position: pos, forward };
   }
 
   private requestPropagation(simTimeMs: number): void {
@@ -618,6 +910,9 @@ export class MeridianEngine {
     const meta = this.satellites.selectByNoradId(noradId);
     if (!meta) return false;
 
+    if (this.cameraController.isLocked()) {
+      this.cameraController.unlock();
+    }
     this.flights.setSelectedEntityId(null);
     this.ships.setSelectedEntityId(null);
 
@@ -633,13 +928,7 @@ export class MeridianEngine {
     if (focusCamera) {
       const satPos = this.satellites.getSatellitePosition(meta.index);
       if (satPos) {
-        const currentDist = Math.max(
-          EARTH_RADIUS_SCENE * 1.8,
-          Math.min(EARTH_RADIUS_SCENE * 4.5, this.camera.position.length()),
-        );
-        this.camera.position.copy(satPos).normalize().multiplyScalar(currentDist);
-        this.camera.lookAt(0, 0, 0);
-        this.controls.update();
+        this.cameraController.focusOnPosition(satPos);
       }
     }
 
@@ -660,6 +949,10 @@ export class MeridianEngine {
     const record = targetLayer.getEntityRecord(entityId);
     if (!record) return false;
 
+    if (this.cameraController.isLocked()) {
+      this.cameraController.unlock();
+    }
+
     this.syncedSelectedNoradId = null;
     this.satellites.selectByIndex(null);
     this.lastOrbitPredictedSimTimeMs = Number.NaN;
@@ -667,19 +960,14 @@ export class MeridianEngine {
     this.flights.setSelectedEntityId(layer === 'flights' ? entityId : null);
     this.ships.setSelectedEntityId(layer === 'ships' ? entityId : null);
 
-    const initialMeta = buildFallbackEntityMetadata(layer, record, this.internalSimTimeMs);
+    const label = targetLayer.getEntityLabel(entityId);
+    const initialMeta = buildFallbackEntityMetadata(layer, record, this.internalSimTimeMs, label);
     useMeridianStore.getState().selectDynamicEntity(layer, entityId, initialMeta);
 
     if (focusCamera) {
       const pos = targetLayer.getEntityPosition(entityId);
       if (pos) {
-        const currentDist = Math.max(
-          EARTH_RADIUS_SCENE * 1.8,
-          Math.min(EARTH_RADIUS_SCENE * 4.5, this.camera.position.length()),
-        );
-        this.camera.position.copy(pos).normalize().multiplyScalar(currentDist);
-        this.camera.lookAt(0, 0, 0);
-        this.controls.update();
+        this.cameraController.focusOnPosition(pos);
       }
     }
 
@@ -693,8 +981,18 @@ export class MeridianEngine {
     return true;
   }
 
+  public selectByKindAndId(kind: RadarHitKind, id: number, focusCamera = true): boolean {
+    if (kind === 'satellite') {
+      return this.selectSatelliteByNoradId(id, focusCamera);
+    }
+    return this.selectDynamicEntity(kind, id, focusCamera);
+  }
+
   public clearSelection(): void {
     if (this.disposed) return;
+    if (this.cameraController.isLocked()) {
+      this.cameraController.unlock();
+    }
     this.syncedSelectedNoradId = null;
     this.satellites.selectByIndex(null);
     this.flights.setSelectedEntityId(null);
@@ -736,10 +1034,7 @@ export class MeridianEngine {
 
       const displayedSecondChanged =
         Math.floor(simTimeMs / 1000) !== Math.floor(this.lastFlushedSimTimeMs / 1000);
-      if (
-        this.hudSyncAccumRealMs >= HUD_CLOCK_SYNC_INTERVAL_MS ||
-        displayedSecondChanged
-      ) {
+      if (this.hudSyncAccumRealMs >= HUD_CLOCK_SYNC_INTERVAL_MS || displayedSecondChanged) {
         this.lastFlushedSimTimeMs = simTimeMs;
         this.hudSyncAccumRealMs = 0;
         useMeridianStore.getState().setSimTimeMs(simTimeMs);
@@ -747,10 +1042,19 @@ export class MeridianEngine {
     }
 
     const state = useMeridianStore.getState();
+
+    // Sync all 6 independent layer visibility toggles -> mesh.visible
     this.earth.update(simTimeMs, deltaSimMs, state.layers.clouds);
     this.satellites.setVisible(state.layers.satellites);
     this.flights.setVisible(state.layers.flights);
     this.ships.setVisible(state.layers.ships);
+    this.staticLayers.setCablesVisible(state.layers.cables);
+    this.staticLayers.setEarthquakesVisible(state.layers.earthquakes);
+
+    // Sync live filters whenever store filters change
+    if (state.filters !== this.appliedFiltersRef) {
+      this.applyFiltersToLayers(state.filters);
+    }
 
     if (state.selectedEntityKey === null) {
       this.flights.setSelectedEntityId(null);
@@ -759,6 +1063,8 @@ export class MeridianEngine {
 
     this.flights.update(this.renderClockMs);
     this.ships.update(this.renderClockMs);
+    this.staticLayers.update(safeDeltaMs);
+    this.radarLayer.update(safeDeltaMs);
 
     if (this.catalogLoaded) {
       this.syncSelectionFromStore(state.selectedNoradId, simTimeMs);
@@ -778,7 +1084,39 @@ export class MeridianEngine {
       }
     }
 
-    this.controls.update();
+    // Sync Lock-On CameraController with store state
+    const locked = state.lockedTarget;
+    if (locked !== null) {
+      if (!this.cameraController.isLocked() || this.cameraController.getLockedTarget() !== locked) {
+        this.cameraController.lock(locked);
+      }
+      const pose = this.resolveLockedTargetPose(locked);
+      this.cameraController.update(safeDeltaMs, pose?.position ?? null, pose?.forward ?? null);
+    } else {
+      if (this.cameraController.isLocked()) {
+        this.cameraController.unlock();
+      }
+      this.cameraController.update(safeDeltaMs);
+    }
+
+    // Periodically refresh active Spatial Radar hits while scan is open
+    const activeScan = this.radarLayer.getScanConfig();
+    if (activeScan && state.radarQuery) {
+      this.radarRefreshAccumMs += safeDeltaMs;
+      if (this.radarRefreshAccumMs >= RADAR_REFRESH_INTERVAL_MS) {
+        this.radarRefreshAccumMs = 0;
+        const refreshed = this.computeRadarSnapshot(
+          activeScan.centerLat,
+          activeScan.centerLon,
+          activeScan.radiusKm,
+        );
+        // Preserve radarArmed during background refreshes so users can re-target cleanly
+        useMeridianStore.getState().setRadarQueryOutput(refreshed, false);
+      }
+    } else if (activeScan && !state.radarQuery) {
+      this.radarLayer.clearScan();
+    }
+
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -830,7 +1168,7 @@ export class MeridianEngine {
     this.stop();
 
     this.telemetryClient?.dispose();
-    this.tleAbortController?.abort();
+    this.abortController?.abort();
     this.worker.onmessage = null;
     this.worker.onerror = null;
     this.worker.terminate();
@@ -846,9 +1184,13 @@ export class MeridianEngine {
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
 
-    this.controls.dispose();
+    this.cameraController.dispose();
     this.scene.remove(this.earth.group);
     this.earth.dispose();
+    this.scene.remove(this.staticLayers.group);
+    this.staticLayers.dispose();
+    this.scene.remove(this.radarLayer.group);
+    this.radarLayer.dispose();
     this.scene.remove(this.satellites.group);
     this.satellites.dispose();
     this.scene.remove(this.flights.group);

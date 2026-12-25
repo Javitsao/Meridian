@@ -488,4 +488,200 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
 
     engine.dispose();
   });
+
+  it('integrates Phase 3 StaticLayers, Lock-On tracking, 500 km Spatial Radar (Shift+Click), and 6-layer toggles + filters (AC-13..AC-16)', () => {
+    const startUtc = Date.UTC(2026, 11, 26, 0, 30, 0);
+    const customTle = `${FALLBACK_TLE_TEXT}STARLINK-31001
+1 59001U 24001A   26360.00000000  .00001200  00000-0  10000-4 0  9995
+2 59001  53.2000 120.0000 0001500  85.0000 275.0000 15.06000000000018
+`;
+
+    useMeridianStore.setState({
+      fps: 0,
+      connectionStatus: 'offline',
+      tleSource: 'loading',
+      satelliteCount: 0,
+      flightCount: 0,
+      shipCount: 0,
+      visibleSatelliteCount: 0,
+      visibleFlightCount: 0,
+      visibleShipCount: 0,
+      cableCount: 0,
+      earthquakeCount: 0,
+      simTimeMs: startUtc,
+      timeScale: 1,
+      paused: false,
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
+      selectedEntityKey: null,
+      selectedEntity: null,
+      lockedTarget: null,
+      radarArmed: false,
+      radarQuery: null,
+      radarSatelliteHits: [],
+      radarFlightHits: [],
+      radarShipHits: [],
+      filters: { satelliteGroup: 'ALL', minFlightAltitudeM: 0, searchQuery: '' },
+      searchMatches: [],
+      layers: {
+        satellites: true,
+        flights: true,
+        ships: true,
+        cables: true,
+        earthquakes: true,
+        clouds: true,
+      },
+    });
+
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enabled: true,
+      target: new THREE.Vector3(0, 0, 0),
+      enableDamping: true,
+      dampingFactor: 0.06,
+      minDistance: EARTH_RADIUS_SCENE * 1.15,
+      maxDistance: EARTH_RADIUS_SCENE * 8,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const engine = new MeridianEngine({
+      container,
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: () => createInlineSatelliteWorker(),
+      tleText: customTle,
+      earthOptions: { loadExternalTextures: false },
+    });
+
+    // AC-13: StaticLayers mounted with submarine cables & USGS earthquake ripples
+    expect(engine.scene.getObjectByName('meridian-static-layers-group')).toBeDefined();
+    expect(engine.staticLayers.getCableCount()).toBeGreaterThanOrEqual(10);
+    expect(engine.staticLayers.getEarthquakeCount()).toBeGreaterThanOrEqual(5);
+    const phaseBefore = engine.staticLayers.getRippleStates()[0]!.phase;
+    engine.stepFrame(600);
+    expect(engine.staticLayers.getRippleStates()[0]!.phase).not.toBeCloseTo(phaseBefore, 4);
+
+    // Push flights & ships with labels for filtering + radar
+    engine.flights.setEntityLabels([
+      { entityId: 0x899001, callsign: 'EVA101', name: 'EVA101 Commercial' },
+      { entityId: 0x899002, callsign: 'ANA202', name: 'ANA202 Commercial' },
+    ]);
+    engine.ships.setEntityLabels([
+      { entityId: 987_654_321, callsign: 'M654321', name: 'EVER VOYAGER 102' },
+    ]);
+
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: startUtc,
+      entities: [
+        { entityId: 0x899001, lat: 0.5, lon: 0.5, alt: 11_200, heading: 45, speed: 240 },
+        { entityId: 0x899002, lat: 25.0, lon: 121.5, alt: 8_200, heading: 90, speed: 230 },
+      ],
+    });
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'ships',
+      timestampMs: startUtc,
+      entities: [
+        { entityId: 987_654_321, lat: -0.5, lon: -0.5, alt: 0, heading: 20, speed: 8.5 },
+      ],
+    });
+
+    // AC-16: Toggle all 6 layers off -> every layer mesh.visible === false
+    const store = useMeridianStore.getState();
+    store.setLayerVisible('satellites', false);
+    store.setLayerVisible('flights', false);
+    store.setLayerVisible('ships', false);
+    store.setLayerVisible('cables', false);
+    store.setLayerVisible('earthquakes', false);
+    store.setLayerVisible('clouds', false);
+    engine.stepFrame(16);
+
+    expect(engine.satellites.points.visible).toBe(false);
+    expect(engine.flights.mesh.visible).toBe(false);
+    expect(engine.ships.mesh.visible).toBe(false);
+    expect(engine.staticLayers.cablesLine.visible).toBe(false);
+    expect(engine.staticLayers.earthquakeMesh.visible).toBe(false);
+    expect(engine.earth.cloudsMesh.visible).toBe(false);
+
+    // Restore layers and test live filters (STARLINK, >= 10000 m, callsign/MMSI search)
+    store.setLayerVisible('satellites', true);
+    store.setLayerVisible('flights', true);
+    store.setLayerVisible('ships', true);
+    store.setSatelliteGroupFilter('STARLINK');
+    store.setMinFlightAltitudeM(10_000);
+    engine.stepFrame(16);
+
+    expect(useMeridianStore.getState().visibleSatelliteCount).toBe(1);
+    expect(engine.satellites.getVisibleNoradIds()).toEqual([59001]);
+    expect(useMeridianStore.getState().visibleFlightCount).toBe(1);
+    expect(engine.flights.mesh.count).toBe(1);
+    expect(engine.flights.getVisibleEntityIds()).toEqual([0x899001]);
+
+    // Callsign search narrows matches cleanly
+    store.resetFilters();
+    store.setSearchQuery('EVA101');
+    engine.stepFrame(16);
+    expect(useMeridianStore.getState().visibleFlightCount).toBe(1);
+    expect(useMeridianStore.getState().searchMatches.some((m) => m.label === 'EVA101')).toBe(true);
+    store.resetFilters();
+    engine.stepFrame(16);
+
+    // AC-15: Shift+Click on Earth center (lat=0, lon=0) triggers 500 km Spatial Radar Query
+    engine.camera.position.set(-300, 0, 0);
+    engine.camera.lookAt(0, 0, 0);
+    engine.camera.updateMatrixWorld();
+    engine.camera.updateProjectionMatrix();
+
+    canvas.dispatch('pointerdown', { clientX: 640, clientY: 360, button: 0, shiftKey: true });
+    canvas.dispatch('pointerup', { clientX: 640, clientY: 360, button: 0, shiftKey: true });
+
+    expect(engine.radarLayer.isActive()).toBe(true);
+    const radarResult = useMeridianStore.getState().radarQuery;
+    expect(radarResult).not.toBeNull();
+    expect(radarResult!.radiusKm).toBe(500);
+    expect(radarResult!.flights).toEqual([0x899001]); // ~78 km from (0,0); 0x899002 is in Taipei (>10,000 km)
+    expect(radarResult!.ships).toEqual([987_654_321]); // ~78 km from (0,0)
+
+    // Regression: arming SCAN to re-target while a scan is active must survive 500 ms periodic refreshes
+    useMeridianStore.getState().setRadarArmed(true);
+    engine.stepFrame(600);
+    expect(useMeridianStore.getState().radarArmed).toBe(true);
+    expect(engine.radarLayer.isActive()).toBe(true);
+
+    engine.clearRadarQuery();
+    expect(engine.radarLayer.isActive()).toBe(false);
+
+    // AC-14: Select ISS (25544), activate LOCK, step frames, then unlock restoring free OrbitControls
+    expect(engine.selectSatelliteByNoradId(25544, false)).toBe(true);
+    expect(engine.lockSelectedTarget()).toBe(true);
+    expect(engine.cameraController.isLocked()).toBe(true);
+    expect(controls.enabled).toBe(false);
+
+    for (let i = 0; i < 40; i++) {
+      engine.stepFrame(33);
+    }
+    const issPos = engine.satellites.getSatellitePosition(engine.satellites.getIndexByNoradId(25544)!)!;
+    expect(engine.camera.position.distanceTo(issPos)).toBeLessThan(40);
+
+    engine.unlockCamera();
+    expect(engine.cameraController.isLocked()).toBe(false);
+    expect(controls.enabled).toBe(true);
+    expect(useMeridianStore.getState().lockedTarget).toBeNull();
+
+    engine.dispose();
+    expect(engine.staticLayers.isDisposed()).toBe(true);
+    expect(engine.radarLayer.isDisposed()).toBe(true);
+    expect(engine.cameraController.isDisposed()).toBe(true);
+  });
 });

@@ -178,4 +178,67 @@ describe('useMeridianStore state & simulation controls', () => {
     expect(useMeridianStore.getState().selectedEntity).toBeNull();
     expect(useMeridianStore.getState().selectedEntityKey).toBeNull();
   });
+
+  it('manages Phase 3 filters, 6-layer toggles, camera lock-on, and spatial radar state (AC-14, AC-15, AC-16)', () => {
+    const store = useMeridianStore.getState();
+
+    // Toggle all 6 layers independently
+    const allLayerKeys = ['satellites', 'flights', 'ships', 'cables', 'earthquakes', 'clouds'] as const;
+    for (const key of allLayerKeys) {
+      store.toggleLayer(key);
+      expect(useMeridianStore.getState().layers[key]).toBe(false);
+      store.setLayerVisible(key, true);
+      expect(useMeridianStore.getState().layers[key]).toBe(true);
+    }
+
+    // Live filters: satellite group, flight min altitude, search query, reset
+    store.setSatelliteGroupFilter('starlink');
+    expect(useMeridianStore.getState().filters.satelliteGroup).toBe('STARLINK');
+    store.setMinFlightAltitudeM(10_000);
+    expect(useMeridianStore.getState().filters.minFlightAltitudeM).toBe(10_000);
+    store.setMinFlightAltitudeM(-500);
+    expect(useMeridianStore.getState().filters.minFlightAltitudeM).toBe(0);
+    store.setMinFlightAltitudeM(10_000);
+    store.setSearchQuery('EVA101');
+    expect(useMeridianStore.getState().filters.searchQuery).toBe('EVA101');
+    store.resetFilters();
+    expect(useMeridianStore.getState().filters).toEqual({
+      satelliteGroup: 'ALL',
+      minFlightAltitudeM: 0,
+      searchQuery: '',
+    });
+
+    // Lock-on camera state tracks selected target and clears on unlock / clearSelection
+    store.selectNoradId(25544);
+    store.toggleLockSelected();
+    expect(useMeridianStore.getState().lockedTarget).toEqual({ kind: 'satellite', noradId: 25544 });
+    store.unlockCamera();
+    expect(useMeridianStore.getState().lockedTarget).toBeNull();
+
+    store.toggleLockSelected();
+    expect(useMeridianStore.getState().lockedTarget).toEqual({ kind: 'satellite', noradId: 25544 });
+    store.clearSelection();
+    expect(useMeridianStore.getState().lockedTarget).toBeNull();
+
+    // Spatial radar state
+    store.toggleRadarArmed();
+    expect(useMeridianStore.getState().radarArmed).toBe(true);
+    store.setRadarQueryOutput({
+      result: {
+        centerLat: 25.033,
+        centerLon: 121.5654,
+        radiusKm: 500,
+        satellites: [25544],
+        flights: [0x899001],
+        ships: [987_654_321],
+      },
+      satelliteHits: [],
+      flightHits: [],
+      shipHits: [],
+    });
+    expect(useMeridianStore.getState().radarArmed).toBe(false);
+    expect(useMeridianStore.getState().radarQuery?.radiusKm).toBe(500);
+    store.clearRadarQuery();
+    expect(useMeridianStore.getState().radarQuery).toBeNull();
+  });
 });

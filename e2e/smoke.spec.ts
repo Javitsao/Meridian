@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 const SCREENSHOT_DIR = resolve(process.cwd(), 'e2e-screenshots');
-const PHASE2_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-2.png');
+const PHASE3_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-3.png');
 
-test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test', () => {
-  test('serves backend REST & binary WebSocket telemetry, renders 3D Earth with Satellites/Flights/Ships, and captures phase-2.png', async ({
+test.describe('Meridian Phase 1 + Phase 2 + Phase 3 browser & telemetry proxy E2E smoke test', () => {
+  test('serves telemetry proxy, renders Earth + Satellites/Flights/Ships/Cables/Earthquakes, exercises LayerPanel, Lock-On Camera & 500 km Spatial Radar, and captures phase-3.png', async ({
     page,
     request,
   }) => {
@@ -32,7 +32,7 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
       failedRequests.push(`${req.failure()?.errorText ?? 'FAILED'} ${req.url()}`);
     });
 
-    // 1. Verify Phase 2 backend REST endpoints via Vite proxy
+    // 1. Verify backend REST endpoints via Vite proxy
     const healthRes = await request.get('/api/health');
     expect(healthRes.status()).toBe(200);
     const healthJson = (await healthRes.json()) as {
@@ -57,6 +57,15 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     const eqJson = (await eqRes.json()) as { source: string; events: unknown[] };
     expect(eqJson.events.length).toBeGreaterThan(0);
 
+    const indexRes = await request.get('/api/entities/index');
+    expect(indexRes.status()).toBe(200);
+    const indexJson = (await indexRes.json()) as {
+      flights: Array<{ entityId: number; callsign: string }>;
+      ships: Array<{ entityId: number; callsign: string }>;
+    };
+    expect(indexJson.flights.length).toBeGreaterThan(0);
+    expect(indexJson.ships.length).toBeGreaterThan(0);
+
     const shipMetaRes = await request.get('/api/entities/ships/987654321');
     expect(shipMetaRes.status()).toBe(200);
     const shipMeta = (await shipMetaRes.json()) as { id: number; entityId: number; layer: string };
@@ -69,7 +78,6 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     expect(replayStatus.mode).toBe('replay');
     expect(replayStatus.frameCount).toBeGreaterThan(0);
 
-    // Toggle replay mode -> live -> replay and verify contract
     const toLiveRes = await request.post('/api/replay/mode', { data: { mode: 'live' } });
     expect(toLiveRes.status()).toBe(200);
     expect(((await toLiveRes.json()) as { mode: string }).mode).toBe('live');
@@ -78,7 +86,7 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     expect(toReplayRes.status()).toBe(200);
     expect(((await toReplayRes.json()) as { mode: string }).mode).toBe('replay');
 
-    // 2. Load the Meridian web app and confirm WebGL canvas mounts with non-zero dimensions
+    // 2. Load Meridian web app and confirm WebGL canvas mounts cleanly
     await page.goto('/', { waitUntil: 'networkidle' });
 
     const canvas = page.locator('[data-testid="meridian-canvas-host"] canvas');
@@ -88,22 +96,49 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     expect(box!.width).toBeGreaterThan(200);
     expect(box!.height).toBeGreaterThan(200);
 
-    // 3. Confirm SGP4 satellites AND live binary WebSocket FLIGHTS & SHIPS frames arrive in HUD
+    // 3. Confirm SGP4 satellites, binary WebSocket FLIGHTS & SHIPS, and Phase 3 StaticLayers arrive
     await expect(page.getByTestId('topbar-sat-count')).toContainText('SAT: 2,500');
     await expect(page.getByTestId('topbar-tle-source')).toContainText(/(fallback|cache|live|bundled)/i);
     await expect(page.getByTestId('topbar-link-status')).toContainText(/replay/i);
     await expect(page.getByTestId('topbar-flight-count')).toContainText(/FLT: [1-9]/);
     await expect(page.getByTestId('topbar-ship-count')).toContainText(/SHP: [1-9]/);
 
-    // 4. Inspect ISS (25544) to exercise worker orbit prediction (90 min / 180 pts) + Inspector HUD
-    await page.getByTestId('quick-select-25544').click();
+    // 4. Phase 3 LayerPanel: 6 layer toggles, Starlink group, Flight >= 10,000 m, and search (AC-13, AC-16)
+    await expect(page.getByTestId('meridian-layer-panel')).toBeVisible();
+    await expect(page.getByTestId('layer-count-cables')).toHaveText('15');
+    await expect(page.getByTestId('layer-count-earthquakes')).toHaveText('10');
+
+    await page.getByTestId('layer-toggle-clouds').click();
+    await expect(page.getByTestId('layer-count-clouds')).toHaveText('OFF');
+    await page.getByTestId('layer-toggle-clouds').click();
+    await expect(page.getByTestId('layer-count-clouds')).toHaveText('ON');
+
+    await page.getByTestId('filter-sat-group-STARLINK').click();
+    await expect(page.getByTestId('layer-count-satellites')).toContainText('1,800/2,500');
+
+    await page.getByTestId('filter-flight-alt-10000').click();
+    await expect(page.getByTestId('layer-count-flights')).toContainText('/320');
+
+    await page.getByTestId('filter-reset-btn').click();
+    await expect(page.getByTestId('layer-count-satellites')).toHaveText('2,500');
+
+    // Search ISS by NORAD ID 25544 and select from results
+    await page.getByTestId('filter-search-input').fill('25544');
+    await expect(page.getByTestId('search-match-satellite-25544')).toBeVisible();
+    await page.getByTestId('search-match-satellite-25544').click();
+    await page.getByTestId('filter-search-clear').click();
+
+    // 5. Inspector + Phase 3 Lock-On Camera Tracking + Escape unlock (AC-07, AC-14)
     await expect(page.getByTestId('inspector-name')).toContainText('ISS (ZARYA)');
     await expect(page.getByTestId('inspector-norad-id')).toHaveText('25544');
     await expect(page.getByTestId('inspector-altitude')).toContainText('km');
     await expect(page.getByTestId('inspector-velocity')).toContainText('km/s');
     await expect(page.getByTestId('inspector-orbit-status')).toContainText('+90 MIN (180 PTS)');
 
-    // Allow a couple of animation frames so WebGL renders Earth + atmosphere + satellites + flights + ships
+    await page.getByTestId('inspector-lock-btn').click();
+    await expect(page.getByTestId('inspector-lock-btn')).toHaveText('UNLOCK');
+    await expect(page.getByTestId('inspector-lock-status')).toHaveText('CAM LOCKED');
+
     await page.evaluate(
       () =>
         new Promise<void>((done) => {
@@ -111,7 +146,26 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
         }),
     );
 
-    // 5. Verify composited WebGL canvas pixels are neither all-black nor uniform void background (#020617)
+    // Escape cleanly unlocks camera and restores free OrbitControls
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('inspector-lock-btn')).toHaveText('LOCK');
+    await expect(page.getByTestId('inspector-lock-status')).toHaveCount(0);
+
+    // 6. Phase 3 Spatial Radar 500 km Surface Query via Taipei preset (AC-15)
+    await page.getByTestId('radar-preset-taipei').click();
+    await expect(page.getByTestId('radar-radius')).toHaveText('R 500 km');
+    await expect(page.getByTestId('radar-center-coords')).toContainText('25.03°N');
+    await expect(page.getByTestId('radar-tab-all')).toContainText(/ALL [1-9]/);
+
+    // Allow WebGL frames to render cables + earthquake ripples + 500 km radar scan ring + ISS orbit
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => done()));
+        }),
+    );
+
+    // 7. Verify composited WebGL canvas pixels are non-blank and non-uniform void background
     const canvasPng = await canvas.screenshot();
     const pixelStats = await page.evaluate(async (pngBytes: number[]) => {
       const blob = new Blob([new Uint8Array(pngBytes)], { type: 'image/png' });
@@ -152,11 +206,14 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     expect(pixelStats.nonBlack).toBeGreaterThan(500);
     expect(pixelStats.nonBackground).toBeGreaterThan(500);
 
-    // Capture full HUD + WebGL Earth + Satellites + Flights + Ships screenshot
+    // Capture full Phase 3 HUD + WebGL Earth screenshot (cables, earthquakes, radar ring, LayerPanel, Inspector, RadarPanel)
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
-    await page.screenshot({ path: PHASE2_SCREENSHOT });
+    await page.screenshot({ path: PHASE3_SCREENSHOT });
 
-    // 6. Exercise TimeScrubber controls (1000x -> Pause -> LIVE) and verify TopBar reacts
+    await page.getByTestId('radar-clear-btn').click();
+    await expect(page.getByTestId('radar-preset-taipei')).toBeVisible();
+
+    // 8. Exercise TimeScrubber controls (1000x -> Pause -> LIVE)
     const topBarMode = page.getByTestId('topbar-sim-mode');
     const topBarClock = page.getByTestId('topbar-utc-clock');
 
@@ -174,7 +231,7 @@ test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test',
     await page.getByTestId('time-live-btn').click();
     await expect(topBarMode).toHaveText('LIVE');
 
-    // 7. Strict zero-error assertions across console, uncaught page errors, and network requests
+    // 9. Strict zero-error assertions across console, uncaught page errors, and network requests
     expect(consoleErrors, `Unexpected console.error: ${consoleErrors.join('; ')}`).toEqual([]);
     expect(pageErrors, `Unexpected pageerror: ${pageErrors.join('; ')}`).toEqual([]);
     expect(failedResponses, `Unexpected HTTP 4xx/5xx: ${failedResponses.join('; ')}`).toEqual([]);

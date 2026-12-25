@@ -5,10 +5,14 @@ export const EARTH_RADIUS_SCENE = 100.0;
 export const EARTH_RADIUS_CABLES = 100.08;
 export const EARTH_RADIUS_SHIPS = 100.12;
 export const EARTH_RADIUS_EARTHQUAKES = 100.15;
+export const EARTH_RADIUS_RADAR = 100.18;
 export const EARTH_RADIUS_FLIGHTS_BASE = 100.35;
 export const FLIGHT_ALT_KM_SCALE = 0.05;
 export const EARTH_RADIUS_CLOUDS = 100.6;
 export const EARTH_RADIUS_ATMOSPHERE = 102.5;
+
+/** Default spatial radar query radius on Earth surface (km). */
+export const DEFAULT_RADAR_RADIUS_KM = 500;
 
 /** Default entity cache TTLs and rolling replay buffer window. */
 export const DEFAULT_FLIGHT_TTL_MS = 60_000;

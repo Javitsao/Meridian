@@ -66,6 +66,16 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(eqBody.events.length).toBeGreaterThanOrEqual(5);
     expect(typeof eqBody.events[0]!.magnitude).toBe('number');
 
+    // Entity metadata index for Phase 3 callsign/vessel search
+    const indexRes = await app.inject({ method: 'GET', url: '/api/entities/index' });
+    expect(indexRes.statusCode).toBe(200);
+    const indexBody = indexRes.json<{
+      flights: Array<{ entityId: number; callsign: string }>;
+      ships: Array<{ entityId: number; callsign: string; name?: string }>;
+    }>();
+    expect(indexBody.flights.length).toBeGreaterThan(0);
+    expect(indexBody.ships.some((s) => s.entityId === 987_654_321)).toBe(true);
+
     // Entity metadata lookup for bundled flight & 9-digit ship MMSI
     const shipRes = await app.inject({ method: 'GET', url: '/api/entities/ships/987654321' });
     expect(shipRes.statusCode).toBe(200);
@@ -416,5 +426,120 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     await app.close();
     app = await buildServer(null);
     expect((await app.inject('/api/health')).statusCode).toBe(200);
+  });
+
+  it('enforces Phase 3 UAT hardening: GET / discovery, trailing slash, 405 methods, 415/400 JSON parity, 414 sanitization, CORS restriction, and live/replay lastUpdated isolation', async () => {
+    let nowMs = Date.UTC(2026, 11, 25, 22, 30, 0);
+    app = await buildServer({
+      config: { mode: 'replay', flightBroadcastIntervalMs: 50, shipBroadcastIntervalMs: 50 },
+      autoStartLoops: true,
+      now: () => nowMs,
+    });
+    await app.ready();
+
+    // 1. Root discovery advertises /api/entities/index & HTTP methods
+    const rootRes = await app.inject({ method: 'GET', url: '/' });
+    expect(rootRes.statusCode).toBe(200);
+    const rootJson = rootRes.json<{
+      endpoints: Record<string, string>;
+      methods: Record<string, string>;
+    }>();
+    expect(rootJson.endpoints.entityIndex).toBe('/api/entities/index');
+    expect(rootJson.methods.replayMode).toBe('POST');
+
+    // 2. Trailing slash on /api/entities/index/ resolves cleanly to 200 (not 400 Invalid layer)
+    const trailingRes = await app.inject({ method: 'GET', url: '/api/entities/index/' });
+    expect(trailingRes.statusCode).toBe(200);
+    expect(trailingRes.headers['x-meridian-source']).toBe('fallback');
+    expect(trailingRes.json<{ flights: unknown[] }>().flights.length).toBeGreaterThan(0);
+
+    // 3. Wrong HTTP methods on known routes return 405 Method Not Allowed with Allow header
+    const getReplayMode = await app.inject({ method: 'GET', url: '/api/replay/mode' });
+    expect(getReplayMode.statusCode).toBe(405);
+    expect(getReplayMode.headers.allow).toBe('POST');
+    expect(getReplayMode.json<{ message: string }>().message).toContain('Use POST');
+
+    const postIndex = await app.inject({ method: 'POST', url: '/api/entities/index' });
+    expect(postIndex.statusCode).toBe(405);
+    expect(postIndex.headers.allow).toBe('GET');
+
+    // 4. Missing Content-Type & form-urlencoded return actionable 415; valid JSON primitive returns 400
+    const formPost = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: JSON.stringify({ mode: 'replay' }),
+    });
+    expect(formPost.statusCode).toBe(415);
+    expect(formPost.json<{ message: string }>().message).toContain('Content-Type: application/json');
+
+    const jsonStringBody = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify('live'),
+    });
+    expect(jsonStringBody.statusCode).toBe(400);
+    expect(jsonStringBody.json<{ message: string }>().message).toContain('Invalid replay mode');
+
+    // 5. Oversized path parameter (> 100 chars) returns clean 414 URI Too Long without echoing input
+    const longId = '9'.repeat(250);
+    const oversizedRes = await app.inject({
+      method: 'GET',
+      url: `/api/entities/flights/${longId}`,
+    });
+    expect(oversizedRes.statusCode).toBe(414);
+    expect(oversizedRes.json<{ error: string; message: string }>()).toMatchObject({
+      error: 'URI Too Long',
+    });
+    expect(oversizedRes.body).not.toContain(longId);
+
+    // 6. CORS allows localhost/127.0.0.1 and rejects untrusted origins & Origin: null on state mutations
+    const localCors = await app.inject({
+      method: 'GET',
+      url: '/api/health',
+      headers: { origin: 'http://127.0.0.1:5173' },
+    });
+    expect(localCors.headers['access-control-allow-origin']).toBe('http://127.0.0.1:5173');
+
+    const evilPost = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { origin: 'http://evil.example.com', 'content-type': 'application/json' },
+      payload: JSON.stringify({ mode: 'live' }),
+    });
+    expect(evilPost.statusCode).toBe(403);
+    expect(evilPost.headers['access-control-allow-origin']).toBeUndefined();
+
+    const nullOriginPost = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { origin: 'null', 'content-type': 'application/json' },
+      payload: JSON.stringify({ mode: 'live' }),
+    });
+    expect(nullOriginPost.statusCode).toBe(403);
+
+    // 7. Plain HTTP GET /ws/telemetry includes Upgrade: websocket header on 426
+    const ws426 = await app.inject({ method: 'GET', url: '/ws/telemetry' });
+    expect(ws426.statusCode).toBe(426);
+    expect(ws426.headers.upgrade).toBe('websocket');
+
+    // 8. Empty LIVE-mode ticks never leak into REPLAY health.lastUpdated, and switching back syncs timestamps
+    const initialHealth = (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>();
+    expect(initialHealth.lastUpdated.flights).toBe(new Date(nowMs).toISOString());
+
+    await app.inject({ method: 'POST', url: '/api/replay/mode', payload: { mode: 'live' } });
+    nowMs += 5_000;
+    await new Promise((r) => setTimeout(r, 80)); // let 50ms timers tick while in empty live mode
+    const liveHealth = (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>();
+    expect(liveHealth.lastUpdated.flights).toBeNull();
+    expect(liveHealth.lastUpdated.ships).toBeNull();
+
+    nowMs += 2_000;
+    const switchBackIso = new Date(nowMs).toISOString();
+    await app.inject({ method: 'POST', url: '/api/replay/mode', payload: { mode: 'replay' } });
+    const replayHealth = (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>();
+    expect(replayHealth.lastUpdated.flights).toBe(switchBackIso);
+    expect(replayHealth.lastUpdated.ships).toBe(switchBackIso);
   });
 });

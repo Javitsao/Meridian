@@ -1,9 +1,14 @@
+import { DEFAULT_RADAR_RADIUS_KM } from '@meridian/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Inspector } from './components/Inspector';
+import { LayerPanel } from './components/LayerPanel';
+import { RadarPanel } from './components/RadarPanel';
 import { TimeScrubber } from './components/TimeScrubber';
 import { TopBar } from './components/TopBar';
 import { MeridianEngine } from './engine/MeridianEngine';
 import { useMeridianStore } from './store/useMeridianStore';
+import type { SearchMatchItem } from './utils/entityFilters';
+import type { RadarHitKind } from './utils/spatialRadar';
 
 export function App() {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -46,7 +51,16 @@ export function App() {
         event.preventDefault();
         useMeridianStore.getState().togglePaused();
       } else if (event.key === 'Escape') {
-        engineRef.current?.clearSelection();
+        const state = useMeridianStore.getState();
+        if (state.lockedTarget !== null) {
+          engineRef.current?.unlockCamera();
+        } else if (state.radarArmed) {
+          state.setRadarArmed(false);
+        } else {
+          engineRef.current?.clearSelection();
+        }
+      } else if (event.key === 'l' || event.key === 'L') {
+        engineRef.current?.toggleLockSelected();
       }
     };
 
@@ -61,6 +75,28 @@ export function App() {
   const handleQuickSelect = useCallback((noradId: number) => {
     engineRef.current?.selectSatelliteByNoradId(noradId, true);
   }, []);
+
+  const handleToggleLock = useCallback(() => {
+    engineRef.current?.toggleLockSelected();
+  }, []);
+
+  const handleTriggerRadar = useCallback(
+    (lat: number, lon: number, radiusKm: number = DEFAULT_RADAR_RADIUS_KM) => {
+      engineRef.current?.triggerRadarQuery(lat, lon, radiusKm);
+    },
+    [],
+  );
+
+  const handleClearRadar = useCallback(() => {
+    engineRef.current?.clearRadarQuery();
+  }, []);
+
+  const handleSelectTarget = useCallback(
+    (kind: RadarHitKind | SearchMatchItem['kind'], id: number) => {
+      engineRef.current?.selectByKindAndId(kind, id, true);
+    },
+    [],
+  );
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-hud-bg text-slate-100">
@@ -81,7 +117,17 @@ export function App() {
       )}
 
       <TopBar />
-      <Inspector onQuickSelect={handleQuickSelect} />
+      <LayerPanel onSelectSearchMatch={handleSelectTarget} />
+
+      <div className="pointer-events-none fixed right-4 top-20 z-20 flex max-h-[calc(100vh-9.5rem)] w-72 flex-col gap-3 overflow-y-auto">
+        <Inspector onQuickSelect={handleQuickSelect} onToggleLock={handleToggleLock} />
+        <RadarPanel
+          onTriggerScan={handleTriggerRadar}
+          onClearScan={handleClearRadar}
+          onSelectHit={handleSelectTarget}
+        />
+      </div>
+
       <TimeScrubber />
     </div>
   );

@@ -1,12 +1,16 @@
 import {
   EARTH_RADIUS_SCENE,
+  cartesianToLatLonAlt,
   degToRad,
   latLonRadiusToCartesian,
   type BinaryEntityRecord,
+  type EntityIndexEntry,
   type TelemetryFrame,
   type TelemetryLayer,
 } from '@meridian/shared';
 import * as THREE from 'three';
+import type { EntityLabelInfo } from '../utils/entityFilters';
+import type { DynamicRadarInput } from '../utils/spatialRadar';
 
 export interface PickedDynamicEntity {
   index: number;
@@ -75,7 +79,15 @@ export class DynamicEntityLayer {
   private prevIndexForCurr = new Int32Array(0);
   private interpolationIntervalMs: number;
   private renderedPositions = new Float32Array(0);
+  private renderedForwards = new Float32Array(0);
+  private visibleSlotToSnapshotIndex = new Int32Array(0);
+  private snapshotIndexToVisibleSlot = new Int32Array(0);
+  private entityLabels = new Map<number, EntityLabelInfo>();
+  private filterPredicate:
+    | ((record: BinaryEntityRecord, label: EntityLabelInfo | undefined) => boolean)
+    | null = null;
   private activeCount = 0;
+  private totalCount = 0;
   private selectedEntityId: number | null = null;
   private lastAlpha = 1;
   private disposed = false;
@@ -218,9 +230,52 @@ export class DynamicEntityLayer {
     if (this.renderedPositions.length < count * 3) {
       this.renderedPositions = new Float32Array(count * 3);
     }
+    if (this.renderedForwards.length < count * 3) {
+      this.renderedForwards = new Float32Array(count * 3);
+    }
+    if (this.visibleSlotToSnapshotIndex.length < count) {
+      this.visibleSlotToSnapshotIndex = new Int32Array(count);
+    }
+    if (this.snapshotIndexToVisibleSlot.length < count) {
+      this.snapshotIndexToVisibleSlot = new Int32Array(count);
+    }
+    this.totalCount = count;
 
     // Render immediately at start of new buffer interval (or alpha=1 if first snapshot)
     this.update(nextSnapshot.receiveTimeMs);
+  }
+
+  public setEntityLabels(entries: readonly EntityIndexEntry[]): void {
+    if (this.disposed) return;
+    this.entityLabels.clear();
+    for (const entry of entries) {
+      this.entityLabels.set(entry.entityId, {
+        callsign: entry.callsign,
+        name: entry.name,
+      });
+    }
+    if (this.filterPredicate && this.currSnapshot) {
+      this.update(this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs);
+    }
+  }
+
+  public getEntityLabel(entityId: number): EntityLabelInfo | undefined {
+    return this.entityLabels.get(entityId);
+  }
+
+  /**
+   * Apply a live filter predicate over dynamic entities while preserving <= 1 InstancedMesh draw call.
+   * Returns the updated count of visible entities.
+   */
+  public setFilterPredicate(
+    predicate: ((record: BinaryEntityRecord, label: EntityLabelInfo | undefined) => boolean) | null,
+  ): number {
+    if (this.disposed) return 0;
+    this.filterPredicate = predicate;
+    if (this.currSnapshot) {
+      this.update(this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs);
+    }
+    return this.activeCount;
   }
 
   /**
@@ -233,6 +288,7 @@ export class DynamicEntityLayer {
     const curr = this.currSnapshot;
     if (!curr || curr.count === 0) {
       this.activeCount = 0;
+      this.totalCount = 0;
       this.mesh.count = 0;
       return;
     }
@@ -246,15 +302,18 @@ export class DynamicEntityLayer {
     this.lastAlpha = alpha;
 
     const count = curr.count;
+    this.totalCount = count;
     const currDirs = curr.unitDirs;
     const currRadii = curr.radii;
     const currHeadings = curr.headings;
     const currIds = curr.ids;
+    const currRecords = curr.records;
     const prevDirs = prev?.unitDirs ?? null;
     const prevRadii = prev?.radii ?? null;
     const prevHeadings = prev?.headings ?? null;
 
     const minR = this.config.minClearanceRadius;
+    let visibleSlot = 0;
 
     for (let i = 0; i < count; i++) {
       const off = i * 3;
@@ -364,28 +423,45 @@ export class DynamicEntityLayer {
       this.tmpRight.normalize();
       this.tmpForward.crossVectors(this.tmpRight, this.tmpDir).normalize();
 
-      this.tmpBasis.makeBasis(this.tmpRight, this.tmpDir, this.tmpForward);
-      this.tmpQuat.setFromRotationMatrix(this.tmpBasis);
-
       const px = ux * radius;
       const py = uy * radius;
       const pz = uz * radius;
       this.renderedPositions[off] = px;
       this.renderedPositions[off + 1] = py;
       this.renderedPositions[off + 2] = pz;
+      this.renderedForwards[off] = this.tmpForward.x;
+      this.renderedForwards[off + 1] = this.tmpForward.y;
+      this.renderedForwards[off + 2] = this.tmpForward.z;
 
-      const isSelected = this.selectedEntityId !== null && currIds[i] === this.selectedEntityId;
+      const record = currRecords[i]!;
+      const entityId = currIds[i]!;
+      const passesFilter =
+        this.filterPredicate === null ||
+        this.filterPredicate(record, this.entityLabels.get(entityId));
+
+      if (!passesFilter) {
+        this.snapshotIndexToVisibleSlot[i] = -1;
+        continue;
+      }
+
+      this.tmpBasis.makeBasis(this.tmpRight, this.tmpDir, this.tmpForward);
+      this.tmpQuat.setFromRotationMatrix(this.tmpBasis);
+
+      const isSelected = this.selectedEntityId !== null && entityId === this.selectedEntityId;
       const scale = isSelected ? this.config.selectedScale : this.config.baseScale;
       this.tmpPos.set(px, py, pz);
       this.tmpScale.set(scale, scale, scale);
       this.tmpMatrix.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
 
-      this.mesh.setMatrixAt(i, this.tmpMatrix);
-      this.mesh.setColorAt(i, isSelected ? this.selectedColor : this.baseColor);
+      this.mesh.setMatrixAt(visibleSlot, this.tmpMatrix);
+      this.mesh.setColorAt(visibleSlot, isSelected ? this.selectedColor : this.baseColor);
+      this.visibleSlotToSnapshotIndex[visibleSlot] = i;
+      this.snapshotIndexToVisibleSlot[i] = visibleSlot;
+      visibleSlot += 1;
     }
 
-    this.activeCount = count;
-    this.mesh.count = count;
+    this.activeCount = visibleSlot;
+    this.mesh.count = visibleSlot;
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) {
       this.mesh.instanceColor.needsUpdate = true;
@@ -453,8 +529,9 @@ export class DynamicEntityLayer {
     let bestNdcZ = Number.POSITIVE_INFINITY;
 
     const positions = this.renderedPositions;
-    for (let i = 0; i < this.activeCount; i++) {
-      const off = i * 3;
+    for (let slot = 0; slot < this.activeCount; slot++) {
+      const snapIdx = this.visibleSlotToSnapshotIndex[slot]!;
+      const off = snapIdx * 3;
       const px = positions[off]!;
       const py = positions[off + 1]!;
       const pz = positions[off + 2]!;
@@ -494,7 +571,7 @@ export class DynamicEntityLayer {
       if (distSq < bestDistSq - 0.25 || (Math.abs(distSq - bestDistSq) <= 0.25 && ndcZ < bestNdcZ)) {
         bestDistSq = distSq;
         bestNdcZ = ndcZ;
-        bestIndex = i;
+        bestIndex = snapIdx;
       }
     }
 
@@ -531,6 +608,57 @@ export class DynamicEntityLayer {
     return this.activeCount;
   }
 
+  public getTotalCount(): number {
+    return this.totalCount;
+  }
+
+  public getVisibleEntityIds(): number[] {
+    if (!this.currSnapshot) return [];
+    const ids: number[] = [];
+    for (let slot = 0; slot < this.activeCount; slot++) {
+      const snapIdx = this.visibleSlotToSnapshotIndex[slot]!;
+      ids.push(this.currSnapshot.ids[snapIdx]!);
+    }
+    return ids;
+  }
+
+  public getCurrentRecords(): readonly BinaryEntityRecord[] {
+    return this.currSnapshot?.records ?? [];
+  }
+
+  /**
+   * Build live Spatial Radar inputs using current interpolated surface coordinates.
+   */
+  public getRadarInputs(): DynamicRadarInput[] {
+    if (!this.currSnapshot) return [];
+    const out: DynamicRadarInput[] = [];
+    const count = this.currSnapshot.count;
+    for (let i = 0; i < count; i++) {
+      const rec = this.currSnapshot.records[i]!;
+      const off = i * 3;
+      const x = this.renderedPositions[off]!;
+      const y = this.renderedPositions[off + 1]!;
+      const z = this.renderedPositions[off + 2]!;
+      let lat = rec.lat;
+      let lon = rec.lon;
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && x * x + y * y + z * z > 1) {
+        const geo = cartesianToLatLonAlt(x, y, z, EARTH_RADIUS_SCENE);
+        lat = geo.lat;
+        lon = geo.lon;
+      }
+      const label = this.entityLabels.get(rec.entityId);
+      out.push({
+        entityId: rec.entityId,
+        lat,
+        lon,
+        alt: rec.alt,
+        callsign: label?.callsign,
+        name: label?.name,
+      });
+    }
+    return out;
+  }
+
   public getCapacity(): number {
     return this.capacity;
   }
@@ -546,21 +674,34 @@ export class DynamicEntityLayer {
   }
 
   public getEntityMatrix(entityId: number, target = new THREE.Matrix4()): THREE.Matrix4 | null {
-    const idx = this.currSnapshot?.idToIndex.get(entityId);
-    if (idx === undefined || idx >= this.activeCount) return null;
-    this.mesh.getMatrixAt(idx, target);
+    const snapIdx = this.currSnapshot?.idToIndex.get(entityId);
+    if (snapIdx === undefined || snapIdx >= this.totalCount) return null;
+    const slot = this.snapshotIndexToVisibleSlot[snapIdx];
+    if (slot === undefined || slot < 0 || slot >= this.activeCount) return null;
+    this.mesh.getMatrixAt(slot, target);
     return target;
   }
 
   public getEntityPosition(entityId: number, target = new THREE.Vector3()): THREE.Vector3 | null {
-    const idx = this.currSnapshot?.idToIndex.get(entityId);
-    if (idx === undefined || idx >= this.activeCount) return null;
-    const off = idx * 3;
+    const snapIdx = this.currSnapshot?.idToIndex.get(entityId);
+    if (snapIdx === undefined || snapIdx >= this.totalCount) return null;
+    const off = snapIdx * 3;
     return target.set(
       this.renderedPositions[off]!,
       this.renderedPositions[off + 1]!,
       this.renderedPositions[off + 2]!,
     );
+  }
+
+  public getEntityForward(entityId: number, target = new THREE.Vector3()): THREE.Vector3 | null {
+    const snapIdx = this.currSnapshot?.idToIndex.get(entityId);
+    if (snapIdx === undefined || snapIdx >= this.totalCount) return null;
+    const off = snapIdx * 3;
+    const fx = this.renderedForwards[off]!;
+    const fy = this.renderedForwards[off + 1]!;
+    const fz = this.renderedForwards[off + 2]!;
+    if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) return null;
+    return target.set(fx, fy, fz);
   }
 
   public isDisposed(): boolean {
