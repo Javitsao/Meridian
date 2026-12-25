@@ -1,4 +1,4 @@
-import type { SatelliteTelemetry } from '@meridian/shared';
+import type { EntityMetadata, SatelliteTelemetry } from '@meridian/shared';
 import { useMeridianStore } from '../store/useMeridianStore';
 
 export function formatLatLon(lat: number, lon: number): string {
@@ -20,6 +20,7 @@ export const QUICK_TARGETS: readonly QuickTargetPreset[] = [
 
 export interface InspectorViewProps {
   selectedSatellite: SatelliteTelemetry | null;
+  selectedEntity?: EntityMetadata | null;
   orbitSampleCount: number;
   onClear: () => void;
   onQuickSelect?: (noradId: number) => void;
@@ -27,15 +28,16 @@ export interface InspectorViewProps {
 
 export function InspectorView({
   selectedSatellite,
+  selectedEntity = null,
   orbitSampleCount,
   onClear,
   onQuickSelect,
 }: InspectorViewProps) {
-  if (!selectedSatellite) {
+  if (!selectedSatellite && !selectedEntity) {
     return (
       <aside
         className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
-        aria-label="Satellite Inspector"
+        aria-label="Target Inspector"
         data-testid="meridian-inspector"
       >
         <div className="flex items-center justify-between border-b border-hud-border/60 pb-2">
@@ -44,8 +46,8 @@ export function InspectorView({
         </div>
 
         <p className="mt-2.5 leading-relaxed text-slate-400">
-          Click any satellite on the globe to inspect live telemetry and its 90-minute predicted
-          orbit.
+          Click any satellite, flight, or ship on the globe to inspect live telemetry and orbital
+          predictions.
         </p>
 
         {onQuickSelect && (
@@ -70,10 +72,115 @@ export function InspectorView({
     );
   }
 
+  if (selectedEntity && !selectedSatellite) {
+    const isFlight = selectedEntity.layer === 'flights';
+    const speedKnots = selectedEntity.speed * 1.943844;
+    const altFeet = Math.round(selectedEntity.alt * 3.28084);
+    const idLabel = isFlight ? 'ICAO24 / ID' : 'MMSI';
+    const idFormatted = isFlight
+      ? `${selectedEntity.entityId.toString(16).toUpperCase().padStart(6, '0')} (${selectedEntity.entityId})`
+      : String(selectedEntity.entityId);
+
+    return (
+      <aside
+        className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
+        aria-label="Target Inspector"
+        data-testid="meridian-inspector"
+      >
+        <div className="flex items-center justify-between border-b border-hud-border/60 pb-2">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${isFlight ? 'bg-amber-400' : 'bg-emerald-400'}`}
+            />
+            <span className="font-semibold tracking-widest text-hud-accent">
+              {isFlight ? 'FLIGHT TELEMETRY' : 'VESSEL TELEMETRY'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClear}
+            aria-label="Clear target selection"
+            data-testid="inspector-clear-btn"
+            className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
+          >
+            ESC
+          </button>
+        </div>
+
+        <div className="mt-3 space-y-2.5 select-text">
+          <div>
+            <div className="text-[10px] tracking-widest text-slate-400">
+              {isFlight ? 'CALLSIGN' : 'VESSEL'}
+            </div>
+            <div
+              className="mt-0.5 truncate text-sm font-semibold text-slate-100"
+              data-testid="inspector-name"
+            >
+              {selectedEntity.name || selectedEntity.callsign}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 border-t border-hud-border/40 pt-2.5 tabular-nums">
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">{idLabel}</div>
+              <div className="mt-0.5 truncate text-slate-100" data-testid="inspector-entity-id">
+                {idFormatted}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">CATEGORY</div>
+              <div className="mt-0.5 truncate text-hud-accent" data-testid="inspector-category">
+                {selectedEntity.category ?? (isFlight ? 'Aircraft' : 'Vessel')}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">ALTITUDE</div>
+              <div className="mt-0.5 text-slate-100" data-testid="inspector-altitude">
+                {isFlight
+                  ? `${Math.round(selectedEntity.alt).toLocaleString('en-US')} m (${altFeet.toLocaleString('en-US')} ft)`
+                  : 'SURFACE (0 m)'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">SPEED</div>
+              <div className="mt-0.5 text-slate-100" data-testid="inspector-speed">
+                {speedKnots.toFixed(1)} kts ({selectedEntity.speed.toFixed(1)} m/s)
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 border-t border-hud-border/40 pt-2.5 tabular-nums">
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">HEADING</div>
+              <div className="mt-0.5 text-slate-200" data-testid="inspector-heading">
+                {String(Math.round(selectedEntity.heading) % 360).padStart(3, '0')}°
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] tracking-widest text-slate-400">ORIGIN</div>
+              <div className="mt-0.5 truncate text-slate-200" data-testid="inspector-origin">
+                {selectedEntity.originCountry ?? 'N/A'}
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-hud-border/40 pt-2.5 tabular-nums">
+            <div className="text-[10px] tracking-widest text-slate-400">COORDINATES</div>
+            <div className="mt-0.5 text-slate-200" data-testid="inspector-coords">
+              {formatLatLon(selectedEntity.lat, selectedEntity.lon)}
+            </div>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  const sat = selectedSatellite!;
   return (
     <aside
       className="pointer-events-auto fixed right-4 top-20 z-20 w-72 border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
-      aria-label="Satellite Inspector"
+      aria-label="Target Inspector"
       data-testid="meridian-inspector"
     >
       <div className="flex items-center justify-between border-b border-hud-border/60 pb-2">
@@ -99,7 +206,7 @@ export function InspectorView({
             className="mt-0.5 truncate text-sm font-semibold text-slate-100"
             data-testid="inspector-name"
           >
-            {selectedSatellite.name}
+            {sat.name}
           </div>
         </div>
 
@@ -107,26 +214,26 @@ export function InspectorView({
           <div>
             <div className="text-[10px] tracking-widest text-slate-400">NORAD ID</div>
             <div className="mt-0.5 text-slate-100" data-testid="inspector-norad-id">
-              {selectedSatellite.noradId}
+              {sat.noradId}
             </div>
           </div>
           <div>
             <div className="text-[10px] tracking-widest text-slate-400">REGIME / GROUP</div>
             <div className="mt-0.5 text-hud-accent" data-testid="inspector-regime">
-              {selectedSatellite.regime} · {selectedSatellite.group}
+              {sat.regime} · {sat.group}
             </div>
           </div>
 
           <div>
             <div className="text-[10px] tracking-widest text-slate-400">ALTITUDE</div>
             <div className="mt-0.5 text-slate-100" data-testid="inspector-altitude">
-              {selectedSatellite.altKm.toFixed(1)} km
+              {sat.altKm.toFixed(1)} km
             </div>
           </div>
           <div>
             <div className="text-[10px] tracking-widest text-slate-400">VELOCITY</div>
             <div className="mt-0.5 text-slate-100" data-testid="inspector-velocity">
-              {selectedSatellite.velocityKmS.toFixed(2)} km/s
+              {sat.velocityKmS.toFixed(2)} km/s
             </div>
           </div>
         </div>
@@ -134,7 +241,7 @@ export function InspectorView({
         <div className="border-t border-hud-border/40 pt-2.5 tabular-nums">
           <div className="text-[10px] tracking-widest text-slate-400">SUB-SATELLITE COORDS</div>
           <div className="mt-0.5 text-slate-200" data-testid="inspector-coords">
-            {formatLatLon(selectedSatellite.lat, selectedSatellite.lon)}
+            {formatLatLon(sat.lat, sat.lon)}
           </div>
         </div>
 
@@ -155,12 +262,14 @@ export interface InspectorProps {
 
 export function Inspector({ onQuickSelect }: InspectorProps) {
   const selectedSatellite = useMeridianStore((s) => s.selectedSatellite);
+  const selectedEntity = useMeridianStore((s) => s.selectedEntity);
   const orbitSampleCount = useMeridianStore((s) => s.orbitSampleCount);
   const clearSelection = useMeridianStore((s) => s.clearSelection);
 
   return (
     <InspectorView
       selectedSatellite={selectedSatellite}
+      selectedEntity={selectedEntity}
       orbitSampleCount={orbitSampleCount}
       onClear={clearSelection}
       onQuickSelect={onQuickSelect}

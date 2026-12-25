@@ -1,8 +1,13 @@
-import type { SatelliteTelemetry } from '@meridian/shared';
+import type {
+  EntityMetadata,
+  SatelliteTelemetry,
+  ServerMode,
+  TelemetryLayer,
+} from '@meridian/shared';
 import { create } from 'zustand';
 
 export type ConnectionStatus = 'offline' | 'connecting' | 'replay' | 'live';
-export type TleSourceStatus = 'loading' | 'bundled' | 'fallback' | 'live';
+export type TleSourceStatus = 'loading' | 'bundled' | 'cache' | 'fallback' | 'live';
 
 export interface LayerVisibility {
   satellites: boolean;
@@ -13,11 +18,19 @@ export interface LayerVisibility {
   clouds: boolean;
 }
 
+export interface SelectedEntityKey {
+  layer: TelemetryLayer;
+  entityId: number;
+}
+
 export interface MeridianState {
   fps: number;
   connectionStatus: ConnectionStatus;
+  serverMode: ServerMode;
   tleSource: TleSourceStatus;
   satelliteCount: number;
+  flightCount: number;
+  shipCount: number;
   simTimeMs: number;
   timeScale: number;
   paused: boolean;
@@ -25,10 +38,15 @@ export interface MeridianState {
   selectedNoradId: number | null;
   selectedSatellite: SatelliteTelemetry | null;
   orbitSampleCount: number;
+  selectedEntityKey: SelectedEntityKey | null;
+  selectedEntity: EntityMetadata | null;
   setFps: (fps: number) => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
+  setServerMode: (mode: ServerMode) => void;
   setTleSource: (source: TleSourceStatus) => void;
   setSatelliteCount: (count: number) => void;
+  setFlightCount: (count: number) => void;
+  setShipCount: (count: number) => void;
   setTimeScale: (scale: number) => void;
   setPaused: (paused: boolean) => void;
   togglePaused: () => void;
@@ -39,14 +57,23 @@ export interface MeridianState {
   selectNoradId: (noradId: number | null) => void;
   setSelectedSatellite: (telemetry: SatelliteTelemetry | null) => void;
   setOrbitSampleCount: (count: number) => void;
+  selectDynamicEntity: (
+    layer: TelemetryLayer,
+    entityId: number,
+    initialMetadata: EntityMetadata,
+  ) => void;
+  setSelectedEntity: (metadata: EntityMetadata | null) => void;
   clearSelection: () => void;
 }
 
 export const useMeridianStore = create<MeridianState>((set) => ({
   fps: 0,
   connectionStatus: 'offline',
+  serverMode: 'replay',
   tleSource: 'loading',
   satelliteCount: 0,
+  flightCount: 0,
+  shipCount: 0,
   simTimeMs: Date.now(),
   timeScale: 1,
   paused: false,
@@ -61,12 +88,19 @@ export const useMeridianStore = create<MeridianState>((set) => ({
   selectedNoradId: null,
   selectedSatellite: null,
   orbitSampleCount: 0,
+  selectedEntityKey: null,
+  selectedEntity: null,
 
   setFps: (fps) => set({ fps: Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0 }),
   setConnectionStatus: (connectionStatus) => set({ connectionStatus }),
+  setServerMode: (serverMode) => set({ serverMode }),
   setTleSource: (tleSource) => set({ tleSource }),
   setSatelliteCount: (satelliteCount) =>
     set({ satelliteCount: Number.isFinite(satelliteCount) ? Math.max(0, satelliteCount) : 0 }),
+  setFlightCount: (flightCount) =>
+    set({ flightCount: Number.isFinite(flightCount) ? Math.max(0, flightCount) : 0 }),
+  setShipCount: (shipCount) =>
+    set({ shipCount: Number.isFinite(shipCount) ? Math.max(0, shipCount) : 0 }),
   setTimeScale: (scale) =>
     set((state) => {
       if (!Number.isFinite(scale) || scale < 0) return state;
@@ -104,8 +138,13 @@ export const useMeridianStore = create<MeridianState>((set) => ({
       if (noradId === null) {
         return { selectedNoradId: null, selectedSatellite: null, orbitSampleCount: 0 };
       }
-      if (state.selectedNoradId === noradId) return state;
-      return { selectedNoradId: noradId, orbitSampleCount: 0 };
+      if (state.selectedNoradId === noradId && state.selectedEntityKey === null) return state;
+      return {
+        selectedNoradId: noradId,
+        orbitSampleCount: 0,
+        selectedEntityKey: null,
+        selectedEntity: null,
+      };
     }),
   setSelectedSatellite: (selectedSatellite) =>
     set((state) => {
@@ -121,6 +160,35 @@ export const useMeridianStore = create<MeridianState>((set) => ({
     }),
   setOrbitSampleCount: (orbitSampleCount) =>
     set({ orbitSampleCount: Math.max(0, Math.floor(orbitSampleCount)) }),
+  selectDynamicEntity: (layer, entityId, initialMetadata) =>
+    set({
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
+      selectedEntityKey: { layer, entityId },
+      selectedEntity: initialMetadata,
+    }),
+  setSelectedEntity: (metadata) =>
+    set((state) => {
+      if (metadata === null) {
+        return { selectedEntity: null, selectedEntityKey: null };
+      }
+      // Ignore stale async metadata replies if selection changed or was cleared
+      if (
+        !state.selectedEntityKey ||
+        state.selectedEntityKey.layer !== metadata.layer ||
+        state.selectedEntityKey.entityId !== metadata.entityId
+      ) {
+        return state;
+      }
+      return { selectedEntity: metadata };
+    }),
   clearSelection: () =>
-    set({ selectedNoradId: null, selectedSatellite: null, orbitSampleCount: 0 }),
+    set({
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
+      selectedEntityKey: null,
+      selectedEntity: null,
+    }),
 }));

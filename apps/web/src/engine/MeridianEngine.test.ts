@@ -1,7 +1,8 @@
-import { EARTH_RADIUS_SCENE } from '@meridian/shared';
+import { BINARY_PROTOCOL_VERSION, EARTH_RADIUS_SCENE } from '@meridian/shared';
 import * as THREE from 'three';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FALLBACK_TLE_TEXT } from '../data/fallbackTle';
+import { TelemetryClient, type BrowserFetchLike } from '../network/TelemetryClient';
 import { useMeridianStore } from '../store/useMeridianStore';
 import {
   createPropagatorWorkerHandler,
@@ -135,6 +136,8 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
 
     expect(engine.scene.getObjectByName('meridian-earth-group')).toBeDefined();
     expect(engine.scene.getObjectByName('meridian-satellites-group')).toBeDefined();
+    expect(engine.scene.getObjectByName('meridian-flights-group')).toBeDefined();
+    expect(engine.scene.getObjectByName('meridian-ships-group')).toBeDefined();
     expect(renderer.setSize).toHaveBeenCalledWith(1280, 720);
     expect(useMeridianStore.getState().satelliteCount).toBeGreaterThanOrEqual(10);
 
@@ -150,6 +153,8 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
     expect(engine.isDisposed()).toBe(true);
     expect(engine.earth.isDisposed()).toBe(true);
     expect(engine.satellites.isDisposed()).toBe(true);
+    expect(engine.flights.isDisposed()).toBe(true);
+    expect(engine.ships.isDisposed()).toBe(true);
     expect(terminateSpy).toHaveBeenCalledTimes(1);
     expect(controls.dispose).toHaveBeenCalledTimes(1);
     expect(renderer.dispose).toHaveBeenCalledTimes(1);
@@ -337,6 +342,149 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
     expect(useMeridianStore.getState().selectedNoradId).toBeNull();
     expect(useMeridianStore.getState().selectedSatellite).toBeNull();
     expect(engine.satellites.orbitLine.visible).toBe(false);
+
+    engine.dispose();
+  });
+
+  it('ingests flight & ship binary telemetry frames, interpolates across frames, and selects clicked ships with REST metadata hydration (AC-12)', async () => {
+    const startUtc = Date.UTC(2026, 11, 26, 0, 30, 0);
+    useMeridianStore.setState({
+      fps: 0,
+      connectionStatus: 'offline',
+      tleSource: 'loading',
+      satelliteCount: 0,
+      flightCount: 0,
+      shipCount: 0,
+      simTimeMs: startUtc,
+      timeScale: 1,
+      paused: false,
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
+      selectedEntityKey: null,
+      selectedEntity: null,
+      layers: {
+        satellites: false, // hide satellites so click unambiguously hits ship
+        flights: true,
+        ships: true,
+        cables: true,
+        earthquakes: true,
+        clouds: true,
+      },
+    });
+
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enableDamping: false,
+      dampingFactor: 0,
+      minDistance: 0,
+      maxDistance: 0,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const fetchMock = vi.fn<BrowserFetchLike>(async (url: string) => {
+      if (url.includes('/api/entities/ships/987654321')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            id: 987_654_321,
+            entityId: 987_654_321,
+            layer: 'ships',
+            callsign: 'EVER99',
+            name: 'EVER GIVEN',
+            originCountry: 'Taiwan',
+            category: 'Container Ship',
+            lat: 0,
+            lon: 0,
+            alt: 0,
+            heading: 45,
+            speed: 9.2,
+            lastSeenMs: startUtc,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'fallback' },
+        text: async () => FALLBACK_TLE_TEXT,
+        json: async () => ({}),
+      };
+    });
+
+    const engine = new MeridianEngine({
+      container,
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: () => createInlineSatelliteWorker(),
+      createTelemetryClient: (handlers) =>
+        new TelemetryClient({
+          wsUrl: 'ws://127.0.0.1:3001/ws/telemetry',
+          webSocketFactory: () => ({
+            binaryType: 'arraybuffer',
+            readyState: 1,
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            close: vi.fn(),
+          }),
+          fetchFn: fetchMock,
+          ...handlers,
+        }),
+      tleText: FALLBACK_TLE_TEXT,
+      earthOptions: { loadExternalTextures: false },
+    });
+
+    engine.stepFrame(0); // sync layers.satellites = false
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: startUtc,
+      entities: [
+        { entityId: 0x899001, lat: 25.033, lon: 121.5654, alt: 10_500, heading: 60, speed: 245 },
+      ],
+    });
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'ships',
+      timestampMs: startUtc,
+      entities: [
+        { entityId: 987_654_321, lat: 0, lon: 0, alt: 0, heading: 45, speed: 9.2 },
+      ],
+    });
+
+    expect(useMeridianStore.getState().flightCount).toBe(1);
+    expect(useMeridianStore.getState().shipCount).toBe(1);
+
+    // Point camera directly at ship (lat=0, lon=0 -> (-100.12, 0, 0))
+    engine.camera.position.set(-300, 0, 0);
+    engine.camera.lookAt(0, 0, 0);
+    engine.camera.updateMatrixWorld();
+    engine.camera.updateProjectionMatrix();
+
+    // Click viewport center -> selects ship 987654321 and hydrates REST metadata
+    canvas.dispatch('pointerdown', { clientX: 640, clientY: 360, button: 0 });
+    canvas.dispatch('pointerup', { clientX: 640, clientY: 360, button: 0 });
+
+    expect(useMeridianStore.getState().selectedEntityKey).toEqual({
+      layer: 'ships',
+      entityId: 987_654_321,
+    });
+
+    await vi.waitFor(() => {
+      expect(useMeridianStore.getState().selectedEntity?.name).toBe('EVER GIVEN');
+    });
 
     engine.dispose();
   });

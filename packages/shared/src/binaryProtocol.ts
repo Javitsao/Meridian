@@ -18,6 +18,15 @@ export class BinaryProtocolError extends Error {
 
 export type BinaryFrameInput = ArrayBuffer | ArrayBufferView;
 
+function safeFormatValue(value: unknown): string {
+  if (typeof value === 'symbol') return value.toString();
+  try {
+    return String(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+
 function layerToCode(layer: TelemetryLayer): number {
   switch (layer) {
     case 'flights':
@@ -26,7 +35,7 @@ function layerToCode(layer: TelemetryLayer): number {
       return LAYER_CODE_SHIPS;
     default:
       throw new BinaryProtocolError(
-        `Unsupported telemetry layer: ${String(layer)}. Expected "flights" or "ships".`,
+        `Unsupported telemetry layer: ${safeFormatValue(layer)}. Expected "flights" or "ships".`,
       );
   }
 }
@@ -50,25 +59,29 @@ function validateEntityFields(
   heading: number,
   speed: number,
 ): void {
-  if (!Number.isInteger(entityId) || entityId < 0 || entityId > MAX_UINT32) {
+  if (typeof entityId !== 'number' || !Number.isInteger(entityId) || entityId < 0 || entityId > MAX_UINT32) {
     throw new BinaryProtocolError(
-      `entityId must be an unsigned 32-bit integer, got: ${String(entityId)}`,
+      `entityId must be an unsigned 32-bit integer, got: ${safeFormatValue(entityId)}`,
     );
   }
-  if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
-    throw new BinaryProtocolError(`Entity ${entityId} has invalid latitude: ${String(lat)}`);
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) {
+    throw new BinaryProtocolError(`Entity ${entityId} has invalid latitude: ${safeFormatValue(lat)}`);
   }
-  if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
-    throw new BinaryProtocolError(`Entity ${entityId} has invalid longitude: ${String(lon)}`);
+  if (typeof lon !== 'number' || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+    throw new BinaryProtocolError(`Entity ${entityId} has invalid longitude: ${safeFormatValue(lon)}`);
   }
-  if (!Number.isFinite(alt)) {
-    throw new BinaryProtocolError(`Entity ${entityId} has non-finite altitude: ${String(alt)}`);
+  if (typeof alt !== 'number' || !Number.isFinite(Math.fround(alt))) {
+    throw new BinaryProtocolError(
+      `Entity ${entityId} has non-finite or float32-overflow altitude: ${safeFormatValue(alt)}`,
+    );
   }
-  if (!Number.isFinite(heading)) {
-    throw new BinaryProtocolError(`Entity ${entityId} has non-finite heading: ${String(heading)}`);
+  if (typeof heading !== 'number' || !Number.isFinite(Math.fround(heading))) {
+    throw new BinaryProtocolError(
+      `Entity ${entityId} has non-finite or float32-overflow heading: ${safeFormatValue(heading)}`,
+    );
   }
-  if (!Number.isFinite(speed) || speed < 0) {
-    throw new BinaryProtocolError(`Entity ${entityId} has invalid speed: ${String(speed)}`);
+  if (typeof speed !== 'number' || !Number.isFinite(Math.fround(speed)) || speed < 0) {
+    throw new BinaryProtocolError(`Entity ${entityId} has invalid speed: ${safeFormatValue(speed)}`);
   }
 }
 
@@ -105,14 +118,14 @@ export function encodeTelemetryFrame(
 
   const version = frame.version ?? BINARY_PROTOCOL_VERSION;
   if (version !== BINARY_PROTOCOL_VERSION) {
-    throw new BinaryProtocolError(`Unsupported protocol version: ${String(version)}`);
+    throw new BinaryProtocolError(`Unsupported protocol version: ${safeFormatValue(version)}`);
   }
 
   const layerCode = layerToCode(frame.layer);
 
-  if (!Number.isFinite(frame.timestampMs)) {
+  if (typeof frame.timestampMs !== 'number' || !Number.isFinite(frame.timestampMs)) {
     throw new BinaryProtocolError(
-      `Frame timestampMs must be a finite number, got: ${String(frame.timestampMs)}`,
+      `Frame timestampMs must be a finite number, got: ${safeFormatValue(frame.timestampMs)}`,
     );
   }
 

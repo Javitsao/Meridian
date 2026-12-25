@@ -6,6 +6,7 @@ import {
   cartesianToLatLonAlt,
   computeSubsolarPoint,
   degToRad,
+  flightAltitudeMetersToSceneRadius,
   haversineKm,
   latLonAltToCartesian,
   normalizeDegrees360,
@@ -77,6 +78,14 @@ describe('Geodetic-to-3D coordinate calibration (AC-04)', () => {
     const r = altitudeKmToSceneRadius(420);
     expect(r).toBeCloseTo(100 * (1 + 420 / EARTH_RADIUS_KM), 6);
     expect(r).toBeCloseTo(106.5924, 3);
+  });
+
+  it('computes flight scene radius clearance per SPEC 3.1 without dipping below base clearance', () => {
+    expect(flightAltitudeMetersToSceneRadius(0)).toBeCloseTo(100.35, 6);
+    expect(flightAltitudeMetersToSceneRadius(-250)).toBeCloseTo(100.35, 6);
+    expect(flightAltitudeMetersToSceneRadius(10_000)).toBeCloseTo(100.85, 6);
+    expect(flightAltitudeMetersToSceneRadius(15_000)).toBeCloseTo(101.1, 6);
+    expect(() => flightAltitudeMetersToSceneRadius(Number.NaN)).toThrow(RangeError);
   });
 
   it('computes accurate subsolar point across seasons and Earth rotation', () => {

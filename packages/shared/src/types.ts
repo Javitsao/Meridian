@@ -2,6 +2,8 @@ export type TelemetryLayer = 'flights' | 'ships';
 
 export type ServerMode = 'live' | 'replay' | 'hybrid';
 
+export type ReplayMode = 'live' | 'replay';
+
 export type DataSourceOrigin = 'live' | 'cache' | 'fallback';
 
 export interface BinaryEntityRecord {
@@ -27,6 +29,8 @@ export interface TelemetryFrame {
 }
 
 export interface EntityMetadata {
+  /** Alias matching REST schema (`id` === `entityId`). */
+  id?: number;
   entityId: number;
   layer: TelemetryLayer;
   callsign: string;
@@ -39,6 +43,23 @@ export interface EntityMetadata {
   heading: number;
   speed: number;
   lastSeenMs: number;
+}
+
+export interface EntityMetadataResponse extends EntityMetadata {
+  id: number;
+}
+
+export interface EarthquakesResponse {
+  source: DataSourceOrigin;
+  updatedAt: string;
+  events: EarthquakeEvent[];
+}
+
+export interface ReplayStatusResponse {
+  mode: ReplayMode;
+  recording: boolean;
+  frameCount: number;
+  durationSec: number;
 }
 
 export interface SatelliteSummary {

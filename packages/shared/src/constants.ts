@@ -6,8 +6,14 @@ export const EARTH_RADIUS_CABLES = 100.08;
 export const EARTH_RADIUS_SHIPS = 100.12;
 export const EARTH_RADIUS_EARTHQUAKES = 100.15;
 export const EARTH_RADIUS_FLIGHTS_BASE = 100.35;
+export const FLIGHT_ALT_KM_SCALE = 0.05;
 export const EARTH_RADIUS_CLOUDS = 100.6;
 export const EARTH_RADIUS_ATMOSPHERE = 102.5;
+
+/** Default entity cache TTLs and rolling replay buffer window. */
+export const DEFAULT_FLIGHT_TTL_MS = 60_000;
+export const DEFAULT_SHIP_TTL_MS = 900_000;
+export const DEFAULT_REPLAY_MAX_DURATION_MS = 300_000;
 
 /** Default longitude UV offset in degrees aligned with equirectangular textures. */
 export const UV_LON_OFFSET_DEG = 0;

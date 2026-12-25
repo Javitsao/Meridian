@@ -1,6 +1,8 @@
 import {
+  EARTH_RADIUS_FLIGHTS_BASE,
   EARTH_RADIUS_KM,
   EARTH_RADIUS_SCENE,
+  FLIGHT_ALT_KM_SCALE,
   UV_LON_OFFSET_DEG,
 } from './constants.js';
 import type { CartesianPoint, GeodeticPoint, SubsolarPoint } from './types.js';
@@ -61,6 +63,15 @@ export function altitudeKmToSceneRadius(
     throw new RangeError(`radiusScene must be > 0, got: ${String(radiusScene)}`);
   }
   return Math.max(0, radiusScene * (1 + altKm / EARTH_RADIUS_KM));
+}
+
+/**
+ * Convert flight altitude in meters above MSL into scene radius units per SPEC 3.1:
+ *   r = 100.35 + max(0, altMeters / 1000) * 0.05
+ */
+export function flightAltitudeMetersToSceneRadius(altMeters: number): number {
+  assertFinite(altMeters, 'altMeters');
+  return EARTH_RADIUS_FLIGHTS_BASE + Math.max(0, altMeters / 1000) * FLIGHT_ALT_KM_SCALE;
 }
 
 /**

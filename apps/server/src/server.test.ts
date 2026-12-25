@@ -1,10 +1,23 @@
-import type { HealthResponse } from '@meridian/shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import {
+  BINARY_PROTOCOL_VERSION,
+  decodeTelemetryFrame,
+  type EarthquakesResponse,
+  type EntityMetadata,
+  type EntityMetadataResponse,
+  type HealthResponse,
+  type ReplayStatusResponse,
+  type TelemetryFrame,
+  type WsStatusMessage,
+} from '@meridian/shared';
 import type { FastifyInstance } from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EntityCache } from './cache/entityCache.js';
+import type { FetchLike } from './collectors/types.js';
 import { loadConfig } from './config.js';
+import { ReplayManager } from './replay/replayManager.js';
 import { buildServer } from './server.js';
 
-describe('Meridian server baseline & config validation (AC-03)', () => {
+describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03, AC-09, AC-10, AC-11)', () => {
   let app: FastifyInstance | null = null;
 
   afterEach(async () => {
@@ -14,24 +27,8 @@ describe('Meridian server baseline & config validation (AC-03)', () => {
     }
   });
 
-  it('responds 200 OK on GET /api/health and GET / with zero external credentials', async () => {
-    app = await buildServer();
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/health',
-    });
-
-    expect(res.statusCode).toBe(200);
-    const body = res.json<HealthResponse>();
-    expect(body.status).toBe('ok');
-    expect(body.mode).toBe('replay');
-    expect(typeof body.uptimeSec).toBe('number');
-    expect(body.counts).toEqual({
-      satellites: 0,
-      flights: 0,
-      ships: 0,
-      earthquakes: 0,
-    });
+  it('boots offline with zero credentials and serves /api/health, /api/satellites/tle, /api/earthquakes, and /api/entities/:layer/:id (AC-03, AC-09)', async () => {
+    app = await buildServer({ autoStartLoops: false });
 
     const rootRes = await app.inject({ method: 'GET', url: '/' });
     expect(rootRes.statusCode).toBe(200);
@@ -39,23 +36,377 @@ describe('Meridian server baseline & config validation (AC-03)', () => {
       service: 'meridian-server',
       health: '/api/health',
     });
+
+    const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
+    expect(healthRes.statusCode).toBe(200);
+    const health = healthRes.json<HealthResponse>();
+    expect(health.status).toBe('ok');
+    expect(health.mode).toBe('replay');
+    expect(typeof health.uptimeSec).toBe('number');
+    expect(health.counts.satellites).toBeGreaterThan(0);
+    expect(health.counts.flights).toBeGreaterThan(0);
+    expect(health.counts.ships).toBeGreaterThan(0);
+    expect(health.counts.earthquakes).toBeGreaterThan(0);
+    expect(health.lastUpdated.satellites).toBeTruthy();
+
+    // TLE endpoint returns text/plain with required X-Meridian-Source and X-Meridian-Updated-At headers
+    const tleRes = await app.inject({ method: 'GET', url: '/api/satellites/tle' });
+    expect(tleRes.statusCode).toBe(200);
+    expect(tleRes.headers['content-type']).toContain('text/plain');
+    expect(['live', 'cache', 'fallback']).toContain(tleRes.headers['x-meridian-source']);
+    expect(typeof tleRes.headers['x-meridian-updated-at']).toBe('string');
+    expect(tleRes.body).toContain('25544');
+
+    // Earthquakes endpoint returns fallback events offline
+    const eqRes = await app.inject({ method: 'GET', url: '/api/earthquakes' });
+    expect(eqRes.statusCode).toBe(200);
+    const eqBody = eqRes.json<EarthquakesResponse>();
+    expect(eqBody.source).toBe('fallback');
+    expect(typeof eqBody.updatedAt).toBe('string');
+    expect(eqBody.events.length).toBeGreaterThanOrEqual(5);
+    expect(typeof eqBody.events[0]!.magnitude).toBe('number');
+
+    // Entity metadata lookup for bundled flight & 9-digit ship MMSI
+    const shipRes = await app.inject({ method: 'GET', url: '/api/entities/ships/987654321' });
+    expect(shipRes.statusCode).toBe(200);
+    const shipMeta = shipRes.json<EntityMetadataResponse>();
+    expect(shipMeta.id).toBe(987_654_321);
+    expect(shipMeta.entityId).toBe(987_654_321);
+    expect(shipMeta.layer).toBe('ships');
+    expect(typeof shipMeta.callsign).toBe('string');
+
+    const flightRes = await app.inject({
+      method: 'GET',
+      url: `/api/entities/flights/${0x899001}`,
+    });
+    expect(flightRes.statusCode).toBe(200);
+    expect(flightRes.json<EntityMetadataResponse>().layer).toBe('flights');
+
+    // Invalid params -> 400; unknown entity -> 404
+    expect((await app.inject({ method: 'GET', url: '/api/entities/satellites/25544' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/entities/flights/not-a-number' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/entities/flights/4294967296' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/entities/ships/999999999' })).statusCode).toBe(404);
+  });
+
+  it('enforces collector rate-limit guards and falls back cleanly when upstream endpoints fail (AC-09)', async () => {
+    let nowMs = 1_766_700_000_000;
+    const failingFetch = vi.fn<FetchLike>().mockRejectedValue(new Error('Upstream unreachable'));
+
+    app = await buildServer({
+      config: { mode: 'live' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      fetchFn: failingFetch,
+      now: () => nowMs,
+    });
+
+    // Rapid burst requests to /api/satellites/tle and /api/earthquakes must each trigger at most 1 upstream attempt
+    for (let i = 0; i < 4; i++) {
+      const tleRes = await app.inject({ method: 'GET', url: '/api/satellites/tle' });
+      expect(tleRes.statusCode).toBe(200);
+      expect(tleRes.headers['x-meridian-source']).toBe('fallback');
+      expect(tleRes.body).toContain('25544');
+
+      const eqRes = await app.inject({ method: 'GET', url: '/api/earthquakes' });
+      expect(eqRes.statusCode).toBe(200);
+      expect(eqRes.json<EarthquakesResponse>().source).toBe('fallback');
+      expect(eqRes.json<EarthquakesResponse>().events.length).toBeGreaterThan(0);
+
+      nowMs += 1000;
+    }
+
+    // 1 attempt for CelesTrak + 1 attempt for USGS despite 4 burst requests each
+    expect(failingFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns 404 on /api/entities/:layer/:id once EntityCache TTL expires (AC-10)', async () => {
+    let nowMs = 1_766_700_000_000;
+    const flightCache = new EntityCache<EntityMetadata>({
+      ttlMs: 60_000,
+      now: () => nowMs,
+    });
+    flightCache.upsert(
+      0xabcdef,
+      {
+        id: 0xabcdef,
+        entityId: 0xabcdef,
+        layer: 'flights',
+        callsign: 'CAL008',
+        originCountry: 'Taiwan',
+        category: 'Heavy',
+        lat: 25.033,
+        lon: 121.5654,
+        alt: 11_000,
+        heading: 60,
+        speed: 250,
+        lastSeenMs: nowMs,
+      },
+      nowMs,
+    );
+
+    app = await buildServer({
+      config: { mode: 'live' },
+      enableUpstream: false,
+      autoStartLoops: false,
+      flightCache,
+      now: () => nowMs,
+    });
+
+    // Available before TTL
+    const okRes = await app.inject({ method: 'GET', url: `/api/entities/flights/${0xabcdef}` });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json<EntityMetadataResponse>().callsign).toBe('CAL008');
+
+    // Evicted after 60s TTL -> 404
+    nowMs += 60_000;
+    expect(flightCache.sweep(nowMs)).toBe(1);
+    const expiredRes = await app.inject({ method: 'GET', url: `/api/entities/flights/${0xabcdef}` });
+    expect(expiredRes.statusCode).toBe(404);
+  });
+
+  it('delivers immediate binary FLIGHTS & SHIPS frames plus JSON status on WS /ws/telemetry and supports replay mode toggle (AC-11)', async () => {
+    const baseMs = Date.UTC(2026, 11, 26, 2, 0, 0);
+    const replayManager = new ReplayManager({ initialMode: 'replay' });
+    // Record a deterministic 2-frame sequence to verify exact playback through WS
+    replayManager.recordFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: baseMs,
+      entities: [
+        { entityId: 0x899010, lat: 25.033, lon: 121.5654, alt: 10_500, heading: 55, speed: 245 },
+      ],
+    });
+    replayManager.recordFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: baseMs + 10_000,
+      entities: [
+        { entityId: 0x899010, lat: 25.15, lon: 121.72, alt: 10_500, heading: 55, speed: 245 },
+      ],
+    });
+    replayManager.recordFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'ships',
+      timestampMs: baseMs,
+      entities: [
+        { entityId: 987_654_321, lat: 24.1, lon: 119.8, alt: 0, heading: 30, speed: 9.2 },
+      ],
+    });
+
+    app = await buildServer({
+      config: { mode: 'replay', flightBroadcastIntervalMs: 60_000, shipBroadcastIntervalMs: 60_000 },
+      autoStartLoops: false,
+      replayManager,
+    });
+    await app.ready();
+
+    // Verify GET /api/replay/status & POST /api/replay/mode toggle
+    const initialStatusRes = await app.inject({ method: 'GET', url: '/api/replay/status' });
+    expect(initialStatusRes.statusCode).toBe(200);
+    expect(initialStatusRes.json<ReplayStatusResponse>()).toMatchObject({
+      mode: 'replay',
+      frameCount: 3,
+    });
+
+    const invalidModeRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'invalid' },
+    });
+    expect(invalidModeRes.statusCode).toBe(400);
+
+    // Connect over WebSocket via Fastify injectWS and collect initial status + binary frames
+    const statuses: WsStatusMessage[] = [];
+    const binaryFrames: TelemetryFrame[] = [];
+
+    let resolveInitialBatch!: () => void;
+    const initialBatchReady = new Promise<void>((resolve) => {
+      resolveInitialBatch = resolve;
+    });
+
+    const ws = await app.injectWS('/ws/telemetry', undefined, {
+      onInit(socket) {
+        socket.on('message', (data: unknown, isBinary: boolean) => {
+          if (isBinary) {
+            const buf = Buffer.isBuffer(data)
+              ? data
+              : Array.isArray(data)
+                ? Buffer.concat(data as Uint8Array[])
+                : Buffer.from(data as ArrayBuffer);
+            binaryFrames.push(decodeTelemetryFrame(buf));
+          } else {
+            statuses.push(JSON.parse(String(data)) as WsStatusMessage);
+          }
+
+          const hasFlights = binaryFrames.some((f) => f.layer === 'flights');
+          const hasShips = binaryFrames.some((f) => f.layer === 'ships');
+          if (statuses.length >= 1 && hasFlights && hasShips) {
+            resolveInitialBatch();
+          }
+        });
+      },
+    });
+
+    await Promise.race([
+      initialBatchReady,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out waiting for initial WS telemetry batch')), 2000),
+      ),
+    ]);
+
+    expect(statuses[0]).toMatchObject({
+      type: 'status',
+      mode: 'replay',
+    });
+    const flightFrame = binaryFrames.find((f) => f.layer === 'flights')!;
+    const shipFrame = binaryFrames.find((f) => f.layer === 'ships')!;
+    expect(flightFrame.entities).toHaveLength(1);
+    expect(flightFrame.entities[0]!.entityId).toBe(0x899010);
+    expect(flightFrame.entities[0]!.lat).toBeCloseTo(25.033, 4);
+    expect(shipFrame.entities).toHaveLength(1);
+    expect(shipFrame.entities[0]!.entityId).toBe(987_654_321);
+
+    // Toggle replay mode -> live -> replay via POST /api/replay/mode and confirm recording flag + live WS update
+    const toLiveRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'live' },
+    });
+    expect(toLiveRes.statusCode).toBe(200);
+    expect(toLiveRes.json<ReplayStatusResponse>()).toMatchObject({
+      mode: 'live',
+      recording: true,
+    });
+
+    const backToReplayRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'replay' },
+    });
+    expect(backToReplayRes.statusCode).toBe(200);
+    expect(backToReplayRes.json<ReplayStatusResponse>()).toMatchObject({
+      mode: 'replay',
+      recording: false,
+    });
+
+    ws.close();
+  });
+
+  it('enforces UAT hardening: wall-clock replay lastSeenMs, uniform error envelope, 415 on text/plain, 426 on HTTP WS, 4KB WS upload cap, and sub-50ms interval clamping', async () => {
+    let nowMs = Date.UTC(2026, 11, 25, 22, 30, 0);
+    app = await buildServer({
+      config: { mode: 'replay', flightBroadcastIntervalMs: 25, shipBroadcastIntervalMs: 15 },
+      autoStartLoops: false,
+      now: () => nowMs,
+    });
+    await app.ready();
+
+    // 1. Initial replay lastSeenMs equals server clock (never hardcoded future timestamp)
+    const initialShipRes = await app.inject({ method: 'GET', url: '/api/entities/ships/987654321' });
+    expect(initialShipRes.statusCode).toBe(200);
+    expect(initialShipRes.json<EntityMetadataResponse>().lastSeenMs).toBe(nowMs);
+
+    // After switching live -> replay at a later time, lastSeenMs advances monotonically
+    nowMs += 5_000;
+    await app.inject({ method: 'POST', url: '/api/replay/mode', payload: { mode: 'live' } });
+    await app.inject({ method: 'POST', url: '/api/replay/mode', payload: { mode: 'replay' } });
+    const afterSwitchRes = await app.inject({ method: 'GET', url: '/api/entities/ships/987654321' });
+    expect(afterSwitchRes.json<EntityMetadataResponse>().lastSeenMs).toBe(nowMs);
+
+    // 2. Uniform { statusCode, error, message } error schema across custom & framework errors + canonical uint32 ID
+    const leadingZeroRes = await app.inject({ method: 'GET', url: '/api/entities/ships/000987654321' });
+    expect(leadingZeroRes.statusCode).toBe(400);
+    expect(leadingZeroRes.json<{ statusCode: number; error: string; message: string }>()).toMatchObject({
+      statusCode: 400,
+      error: 'Bad Request',
+    });
+
+    // 3. Content-Type: text/plain on POST /api/replay/mode -> 415 Unsupported Media Type
+    const textPlainRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      headers: { 'content-type': 'text/plain' },
+      payload: JSON.stringify({ mode: 'replay' }),
+    });
+    expect(textPlainRes.statusCode).toBe(415);
+    expect(textPlainRes.json<{ statusCode: number; error: string; message: string }>()).toMatchObject({
+      statusCode: 415,
+      error: 'Unsupported Media Type',
+    });
+
+    // 4. Plain HTTP GET /ws/telemetry -> 426 Upgrade Required
+    const httpWsRes = await app.inject({ method: 'GET', url: '/ws/telemetry' });
+    expect(httpWsRes.statusCode).toBe(426);
+    expect(httpWsRes.json<{ statusCode: number; error: string; message: string }>()).toMatchObject({
+      statusCode: 426,
+      error: 'Upgrade Required',
+    });
+
+    // 5. Oversized client->server WS frame (> 4 KB) closes socket with 1009 (Message Too Big)
+    let closeCode: number | null = null;
+    const closedPromise = new Promise<void>((resolve) => {
+      void app!.injectWS('/ws/telemetry', undefined, {
+        onInit(socket) {
+          socket.on('close', (code: number) => {
+            closeCode = code;
+            resolve();
+          });
+        },
+        onOpen(socket) {
+          socket.send(Buffer.alloc(16 * 1024, 0xaa), { binary: true });
+        },
+      });
+    });
+
+    await Promise.race([
+      closedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Expected oversized WS upload to close socket')), 1500),
+      ),
+    ]);
+    expect(closeCode).toBe(1009);
+
+    // 6. Sub-50ms broadcast intervals clamp cleanly to 50ms rather than silently jumping to 10s default
+    expect(loadConfig({ FLIGHT_BROADCAST_INTERVAL_MS: '25', SHIP_BROADCAST_INTERVAL_MS: '10' })).toMatchObject({
+      flightBroadcastIntervalMs: 50,
+      shipBroadcastIntervalMs: 50,
+    });
   });
 
   it('sanitizes env config and buildServer overrides against blank HOST, invalid modes, hex ports, and null args', async () => {
-    expect(loadConfig({ HOST: '', PORT: '0', MERIDIAN_MODE: 'LIVE' })).toEqual({
+    expect(
+      loadConfig({
+        HOST: '',
+        PORT: '0',
+        MERIDIAN_MODE: 'LIVE',
+        OPENSKY_BBOX: '20,115,30,130',
+        FLIGHT_TTL_MS: '45000',
+      }),
+    ).toMatchObject({
       host: '127.0.0.1',
       port: 0,
       mode: 'live',
+      openSkyBbox: { lamin: 20, lomin: 115, lamax: 30, lomax: 130 },
+      flightTtlMs: 45_000,
     });
-    expect(loadConfig({ HOST: '   ', PORT: '0x1F90', MERIDIAN_MODE: 'auto' })).toEqual({
+    expect(
+      loadConfig({
+        HOST: '   ',
+        PORT: '0x1F90',
+        MERIDIAN_MODE: 'auto',
+        OPENSKY_BBOX: '95,0,-10,200',
+      }),
+    ).toMatchObject({
       host: '127.0.0.1',
       port: 3001,
       mode: 'replay',
+      openSkyBbox: null,
     });
     expect(loadConfig(null).host).toBe('127.0.0.1');
 
-    // buildServer must sanitize invalid mode overrides so /api/health never violates ServerMode contract
     app = await buildServer({
+      autoStartLoops: false,
       config: { host: '   ', port: -1, mode: 'INVALID' as unknown as 'replay' },
     });
     const res = await app.inject({ method: 'GET', url: '/api/health' });

@@ -1,7 +1,15 @@
-import { EARTH_RADIUS_SCENE } from '@meridian/shared';
+import {
+  EARTH_RADIUS_SCENE,
+  type BinaryEntityRecord,
+  type EntityMetadata,
+  type TelemetryFrame,
+  type TelemetryLayer,
+  type WsStatusMessage,
+} from '@meridian/shared';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { FALLBACK_TLE_TEXT } from '../data/fallbackTle';
+import { TelemetryClient, type TelemetryClientOptions } from '../network/TelemetryClient';
 import { useMeridianStore } from '../store/useMeridianStore';
 import {
   createPropagatorWorkerHandler,
@@ -9,7 +17,9 @@ import {
   type PropagatorWorkerResponse,
 } from '../workers/propagator.worker';
 import { Earth, type EarthOptions } from './Earth';
+import { FlightLayer } from './FlightLayer';
 import { SatelliteLayer } from './SatelliteLayer';
+import { ShipLayer } from './ShipLayer';
 
 export interface RendererLike {
   domElement: HTMLCanvasElement;
@@ -42,6 +52,13 @@ export interface MeridianEngineOptions {
   createRenderer?: () => RendererLike;
   createControls?: (camera: THREE.PerspectiveCamera, domElement: HTMLElement) => ControlsLike;
   createWorker?: () => SatelliteWorkerLike;
+  /** Optional custom TelemetryClient factory for deterministic tests. */
+  createTelemetryClient?: (handlers: Pick<
+    TelemetryClientOptions,
+    'onFrame' | 'onStatus' | 'onConnectionChange'
+  >) => TelemetryClient;
+  /** Enable WebSocket + REST backend telemetry sync (default true in browser). */
+  enableTelemetry?: boolean;
   /** Optional inline TLE text (skips network fetch when provided, useful in tests). */
   tleText?: string;
   /** URL for bundled TLE catalog (defaults to '/data/satellites.tle'). */
@@ -119,6 +136,29 @@ function createStarfieldBackground(): THREE.Points<THREE.BufferGeometry, THREE.P
   return stars;
 }
 
+function buildFallbackEntityMetadata(
+  layer: TelemetryLayer,
+  record: BinaryEntityRecord,
+  timestampMs: number,
+): EntityMetadata {
+  return {
+    id: record.entityId,
+    entityId: record.entityId,
+    layer,
+    callsign:
+      layer === 'flights'
+        ? `ICAO-${record.entityId.toString(16).toUpperCase().padStart(6, '0')}`
+        : `MMSI-${record.entityId}`,
+    category: layer === 'flights' ? 'Aircraft' : 'Vessel',
+    lat: record.lat,
+    lon: record.lon,
+    alt: record.alt,
+    heading: record.heading,
+    speed: record.speed,
+    lastSeenMs: timestampMs,
+  };
+}
+
 export class MeridianEngine {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
@@ -126,6 +166,9 @@ export class MeridianEngine {
   public readonly controls: ControlsLike;
   public readonly earth: Earth;
   public readonly satellites: SatelliteLayer;
+  public readonly flights: FlightLayer;
+  public readonly ships: ShipLayer;
+  public readonly telemetryClient: TelemetryClient | null;
 
   private readonly container: HTMLElement;
   private readonly starfield: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
@@ -144,6 +187,7 @@ export class MeridianEngine {
   private propagationInFlight = false;
   private internalSimTimeMs: number;
   private lastFlushedSimTimeMs: number;
+  private renderClockMs = 0;
   private hudSyncAccumRealMs = 0;
   private lastPropagatedSimTimeMs = Number.NaN;
   private lastOrbitPredictedSimTimeMs = Number.NaN;
@@ -214,11 +258,46 @@ export class MeridianEngine {
     const width = Math.max(1, rect.width || this.container.clientWidth);
     const height = Math.max(1, rect.height || this.container.clientHeight);
 
-    const hit = this.satellites.pickAtScreenPoint(localX, localY, width, height, this.camera, 16);
-    if (hit) {
-      this.selectSatelliteByNoradId(hit.meta.noradId, false);
-    } else {
+    const satHit = this.satellites.pickAtScreenPoint(localX, localY, width, height, this.camera, 16);
+    const flightHit = this.flights.pickAtScreenPoint(localX, localY, width, height, this.camera, 14);
+    const shipHit = this.ships.pickAtScreenPoint(localX, localY, width, height, this.camera, 14);
+
+    type Candidate =
+      | { kind: 'satellite'; dist: number; noradId: number }
+      | { kind: 'dynamic'; dist: number; layer: TelemetryLayer; entityId: number };
+
+    const candidates: Candidate[] = [];
+    if (satHit) {
+      candidates.push({ kind: 'satellite', dist: satHit.distancePx, noradId: satHit.meta.noradId });
+    }
+    if (flightHit) {
+      candidates.push({
+        kind: 'dynamic',
+        dist: flightHit.distancePx,
+        layer: 'flights',
+        entityId: flightHit.entityId,
+      });
+    }
+    if (shipHit) {
+      candidates.push({
+        kind: 'dynamic',
+        dist: shipHit.distancePx,
+        layer: 'ships',
+        entityId: shipHit.entityId,
+      });
+    }
+
+    if (candidates.length === 0) {
       this.clearSelection();
+      return;
+    }
+
+    candidates.sort((a, b) => a.dist - b.dist);
+    const best = candidates[0]!;
+    if (best.kind === 'satellite') {
+      this.selectSatelliteByNoradId(best.noradId, false);
+    } else {
+      this.selectDynamicEntity(best.layer, best.entityId, false);
     }
   };
 
@@ -271,6 +350,27 @@ export class MeridianEngine {
     }
   };
 
+  private readonly handleTelemetryStatus = (status: WsStatusMessage): void => {
+    if (this.disposed) return;
+    const store = useMeridianStore.getState();
+    store.setServerMode(status.mode);
+    store.setConnectionStatus(status.mode === 'replay' ? 'replay' : 'live');
+  };
+
+  private readonly handleTelemetryConnectionChange = (
+    connState: 'connecting' | 'connected' | 'offline',
+  ): void => {
+    if (this.disposed) return;
+    const store = useMeridianStore.getState();
+    if (connState === 'offline') {
+      store.setConnectionStatus('offline');
+    } else if (connState === 'connecting') {
+      store.setConnectionStatus('connecting');
+    } else {
+      store.setConnectionStatus(store.serverMode === 'replay' ? 'replay' : 'live');
+    }
+  };
+
   constructor(options: MeridianEngineOptions) {
     this.container = options.container;
     this.onFpsSample = options.onFpsSample;
@@ -281,6 +381,7 @@ export class MeridianEngine {
     const initialSimTimeMs = useMeridianStore.getState().simTimeMs;
     this.internalSimTimeMs = initialSimTimeMs;
     this.lastFlushedSimTimeMs = initialSimTimeMs;
+    this.renderClockMs = typeof performance !== 'undefined' ? performance.now() : 0;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#020617');
@@ -327,6 +428,34 @@ export class MeridianEngine {
     this.satellites = new SatelliteLayer(dpr);
     this.scene.add(this.satellites.group);
 
+    this.flights = new FlightLayer();
+    this.scene.add(this.flights.group);
+
+    this.ships = new ShipLayer();
+    this.scene.add(this.ships.group);
+
+    const telemetryHandlers = {
+      onFrame: (frame: TelemetryFrame) => this.pushTelemetryFrame(frame),
+      onStatus: this.handleTelemetryStatus,
+      onConnectionChange: this.handleTelemetryConnectionChange,
+    };
+
+    const shouldInitTelemetry =
+      options.createTelemetryClient !== undefined ||
+      (options.enableTelemetry ?? (typeof window !== 'undefined' && options.tleText === undefined));
+
+    if (shouldInitTelemetry) {
+      this.telemetryClient =
+        options.createTelemetryClient?.(telemetryHandlers) ??
+        new TelemetryClient({
+          bundledTleUrl: options.tleUrl ?? '/data/satellites.tle',
+          ...telemetryHandlers,
+        });
+      this.telemetryClient.connect();
+    } else {
+      this.telemetryClient = null;
+    }
+
     this.worker = this.initWorker(options.createWorker);
     this.worker.onmessage = this.handleWorkerMessage;
     this.worker.onerror = () => {
@@ -366,6 +495,15 @@ export class MeridianEngine {
       return;
     }
 
+    if (this.telemetryClient) {
+      void this.telemetryClient.fetchTle().then(({ tleText, source }) => {
+        if (this.disposed) return;
+        useMeridianStore.getState().setTleSource(source);
+        this.worker.postMessage({ type: 'LOAD_TLE', tleText });
+      });
+      return;
+    }
+
     if (typeof fetch !== 'function' || typeof window === 'undefined') {
       useMeridianStore.getState().setTleSource('fallback');
       this.worker.postMessage({ type: 'LOAD_TLE', tleText: FALLBACK_TLE_TEXT });
@@ -389,6 +527,43 @@ export class MeridianEngine {
         useMeridianStore.getState().setTleSource('fallback');
         this.worker.postMessage({ type: 'LOAD_TLE', tleText: FALLBACK_TLE_TEXT });
       });
+  }
+
+  /**
+   * Push a decoded binary TelemetryFrame into FlightLayer or ShipLayer and sync counts.
+   */
+  public pushTelemetryFrame(
+    frame: TelemetryFrame,
+    receiveTimeMs: number = this.renderClockMs,
+  ): void {
+    if (this.disposed) return;
+
+    const store = useMeridianStore.getState();
+    if (frame.layer === 'flights') {
+      this.flights.pushFrame(frame, receiveTimeMs);
+      store.setFlightCount(frame.entities.length);
+    } else if (frame.layer === 'ships') {
+      this.ships.pushFrame(frame, receiveTimeMs);
+      store.setShipCount(frame.entities.length);
+    }
+
+    // Refresh coordinates of currently selected dynamic entity if included in this snapshot
+    const key = store.selectedEntityKey;
+    if (key && key.layer === frame.layer) {
+      const layer = frame.layer === 'flights' ? this.flights : this.ships;
+      const updated = layer.getEntityRecord(key.entityId);
+      if (updated && store.selectedEntity) {
+        store.setSelectedEntity({
+          ...store.selectedEntity,
+          lat: updated.lat,
+          lon: updated.lon,
+          alt: updated.alt,
+          heading: updated.heading,
+          speed: updated.speed,
+          lastSeenMs: frame.timestampMs,
+        });
+      }
+    }
   }
 
   private requestPropagation(simTimeMs: number): void {
@@ -426,6 +601,8 @@ export class MeridianEngine {
 
     const meta = this.satellites.selectByNoradId(noradId);
     if (!meta) return;
+    this.flights.setSelectedEntityId(null);
+    this.ships.setSelectedEntityId(null);
     this.requestOrbitPrediction(meta.index, simTimeMs);
     this.propagationInFlight = false;
     this.requestPropagation(simTimeMs);
@@ -440,6 +617,9 @@ export class MeridianEngine {
     if (this.disposed || !this.catalogLoaded) return false;
     const meta = this.satellites.selectByNoradId(noradId);
     if (!meta) return false;
+
+    this.flights.setSelectedEntityId(null);
+    this.ships.setSelectedEntityId(null);
 
     const store = useMeridianStore.getState();
     const activeSimTimeMs = this.syncInternalClockFromStore(store.simTimeMs);
@@ -466,10 +646,59 @@ export class MeridianEngine {
     return true;
   }
 
+  /**
+   * Select an active flight or ship entity, highlight its InstancedMesh marker,
+   * populate immediate Inspector telemetry, and asynchronously hydrate metadata from REST.
+   */
+  public selectDynamicEntity(
+    layer: TelemetryLayer,
+    entityId: number,
+    focusCamera = false,
+  ): boolean {
+    if (this.disposed) return false;
+    const targetLayer = layer === 'flights' ? this.flights : this.ships;
+    const record = targetLayer.getEntityRecord(entityId);
+    if (!record) return false;
+
+    this.syncedSelectedNoradId = null;
+    this.satellites.selectByIndex(null);
+    this.lastOrbitPredictedSimTimeMs = Number.NaN;
+
+    this.flights.setSelectedEntityId(layer === 'flights' ? entityId : null);
+    this.ships.setSelectedEntityId(layer === 'ships' ? entityId : null);
+
+    const initialMeta = buildFallbackEntityMetadata(layer, record, this.internalSimTimeMs);
+    useMeridianStore.getState().selectDynamicEntity(layer, entityId, initialMeta);
+
+    if (focusCamera) {
+      const pos = targetLayer.getEntityPosition(entityId);
+      if (pos) {
+        const currentDist = Math.max(
+          EARTH_RADIUS_SCENE * 1.8,
+          Math.min(EARTH_RADIUS_SCENE * 4.5, this.camera.position.length()),
+        );
+        this.camera.position.copy(pos).normalize().multiplyScalar(currentDist);
+        this.camera.lookAt(0, 0, 0);
+        this.controls.update();
+      }
+    }
+
+    if (this.telemetryClient) {
+      void this.telemetryClient.fetchEntityMetadata(layer, entityId).then((meta) => {
+        if (this.disposed || !meta) return;
+        useMeridianStore.getState().setSelectedEntity(meta);
+      });
+    }
+
+    return true;
+  }
+
   public clearSelection(): void {
     if (this.disposed) return;
     this.syncedSelectedNoradId = null;
     this.satellites.selectByIndex(null);
+    this.flights.setSelectedEntityId(null);
+    this.ships.setSelectedEntityId(null);
     this.lastOrbitPredictedSimTimeMs = Number.NaN;
     useMeridianStore.getState().clearSelection();
   }
@@ -491,6 +720,8 @@ export class MeridianEngine {
     if (this.disposed) return;
 
     const safeDeltaMs = Number.isFinite(deltaRealMs) && deltaRealMs > 0 ? deltaRealMs : 0;
+    this.renderClockMs += safeDeltaMs;
+
     const preState = useMeridianStore.getState();
     let simTimeMs = this.syncInternalClockFromStore(preState.simTimeMs);
     const deltaSimMs = preState.paused ? 0 : safeDeltaMs * preState.timeScale;
@@ -518,6 +749,16 @@ export class MeridianEngine {
     const state = useMeridianStore.getState();
     this.earth.update(simTimeMs, deltaSimMs, state.layers.clouds);
     this.satellites.setVisible(state.layers.satellites);
+    this.flights.setVisible(state.layers.flights);
+    this.ships.setVisible(state.layers.ships);
+
+    if (state.selectedEntityKey === null) {
+      this.flights.setSelectedEntityId(null);
+      this.ships.setSelectedEntityId(null);
+    }
+
+    this.flights.update(this.renderClockMs);
+    this.ships.update(this.renderClockMs);
 
     if (this.catalogLoaded) {
       this.syncSelectionFromStore(state.selectedNoradId, simTimeMs);
@@ -588,6 +829,7 @@ export class MeridianEngine {
     this.disposed = true;
     this.stop();
 
+    this.telemetryClient?.dispose();
     this.tleAbortController?.abort();
     this.worker.onmessage = null;
     this.worker.onerror = null;
@@ -609,6 +851,10 @@ export class MeridianEngine {
     this.earth.dispose();
     this.scene.remove(this.satellites.group);
     this.satellites.dispose();
+    this.scene.remove(this.flights.group);
+    this.flights.dispose();
+    this.scene.remove(this.ships.group);
+    this.ships.dispose();
     this.scene.remove(this.starfield);
     this.starfield.geometry.dispose();
     this.starfield.material.dispose();

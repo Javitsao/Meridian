@@ -183,6 +183,36 @@ describe('binary telemetry protocol (AC-02)', () => {
 
     // Non-buffer inputs must throw BinaryProtocolError (not raw TypeError)
     expect(() => decodeTelemetryFrame(null as unknown as ArrayBuffer)).toThrow(BinaryProtocolError);
+
+    // Float32-overflowing values and null-prototype objects must throw BinaryProtocolError (never emit Infinity or raw TypeError)
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: 0, lon: 0, alt: 1e39, heading: 90, speed: 10 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: 0, lon: 0, alt: 0, heading: 1e39, speed: 10 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: 0, lon: 0, alt: 0, heading: 90, speed: 1e39 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: Object.create(null) as 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [],
+      }),
+    ).toThrow(BinaryProtocolError);
   });
 
   it('decodes Uint8Array, DataView, and pooled Buffer slices with non-zero byteOffset', () => {

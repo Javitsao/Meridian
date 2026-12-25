@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 const SCREENSHOT_DIR = resolve(process.cwd(), 'e2e-screenshots');
-const PHASE1_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-1.png');
+const PHASE2_SCREENSHOT = resolve(SCREENSHOT_DIR, 'phase-2.png');
 
-test.describe('Meridian Phase 1 browser smoke test', () => {
-  test('renders WebGL Day/Night Earth, propagates satellites via worker, responds to TimeScrubber, and captures phase-1.png', async ({
+test.describe('Meridian Phase 1 + Phase 2 browser & telemetry proxy smoke test', () => {
+  test('serves backend REST & binary WebSocket telemetry, renders 3D Earth with Satellites/Flights/Ships, and captures phase-2.png', async ({
     page,
     request,
   }) => {
@@ -32,11 +32,51 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
       failedRequests.push(`${req.failure()?.errorText ?? 'FAILED'} ${req.url()}`);
     });
 
-    // 1. Verify backend health proxy is live alongside frontend preview
+    // 1. Verify Phase 2 backend REST endpoints via Vite proxy
     const healthRes = await request.get('/api/health');
     expect(healthRes.status()).toBe(200);
-    const healthJson = (await healthRes.json()) as { status: string; mode: string };
+    const healthJson = (await healthRes.json()) as {
+      status: string;
+      mode: string;
+      counts: { satellites: number; flights: number; ships: number; earthquakes: number };
+    };
     expect(healthJson.status).toBe('ok');
+    expect(healthJson.mode).toBe('replay');
+    expect(healthJson.counts.satellites).toBeGreaterThanOrEqual(2500);
+    expect(healthJson.counts.flights).toBeGreaterThan(0);
+    expect(healthJson.counts.ships).toBeGreaterThan(0);
+    expect(healthJson.counts.earthquakes).toBeGreaterThan(0);
+
+    const tleRes = await request.get('/api/satellites/tle');
+    expect(tleRes.status()).toBe(200);
+    expect(tleRes.headers()['x-meridian-source']).toMatch(/^(live|cache|fallback)$/);
+    expect(await tleRes.text()).toContain('25544');
+
+    const eqRes = await request.get('/api/earthquakes');
+    expect(eqRes.status()).toBe(200);
+    const eqJson = (await eqRes.json()) as { source: string; events: unknown[] };
+    expect(eqJson.events.length).toBeGreaterThan(0);
+
+    const shipMetaRes = await request.get('/api/entities/ships/987654321');
+    expect(shipMetaRes.status()).toBe(200);
+    const shipMeta = (await shipMetaRes.json()) as { id: number; entityId: number; layer: string };
+    expect(shipMeta.id).toBe(987_654_321);
+    expect(shipMeta.layer).toBe('ships');
+
+    const replayStatusRes = await request.get('/api/replay/status');
+    expect(replayStatusRes.status()).toBe(200);
+    const replayStatus = (await replayStatusRes.json()) as { mode: string; frameCount: number };
+    expect(replayStatus.mode).toBe('replay');
+    expect(replayStatus.frameCount).toBeGreaterThan(0);
+
+    // Toggle replay mode -> live -> replay and verify contract
+    const toLiveRes = await request.post('/api/replay/mode', { data: { mode: 'live' } });
+    expect(toLiveRes.status()).toBe(200);
+    expect(((await toLiveRes.json()) as { mode: string }).mode).toBe('live');
+
+    const toReplayRes = await request.post('/api/replay/mode', { data: { mode: 'replay' } });
+    expect(toReplayRes.status()).toBe(200);
+    expect(((await toReplayRes.json()) as { mode: string }).mode).toBe('replay');
 
     // 2. Load the Meridian web app and confirm WebGL canvas mounts with non-zero dimensions
     await page.goto('/', { waitUntil: 'networkidle' });
@@ -48,9 +88,12 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
     expect(box!.width).toBeGreaterThan(200);
     expect(box!.height).toBeGreaterThan(200);
 
-    // 3. Confirm propagator.worker parses the bundled 2,500-satellite catalog with zero errors
+    // 3. Confirm SGP4 satellites AND live binary WebSocket FLIGHTS & SHIPS frames arrive in HUD
     await expect(page.getByTestId('topbar-sat-count')).toContainText('SAT: 2,500');
-    await expect(page.getByTestId('topbar-tle-source')).toContainText(/bundled/i);
+    await expect(page.getByTestId('topbar-tle-source')).toContainText(/(fallback|cache|live|bundled)/i);
+    await expect(page.getByTestId('topbar-link-status')).toContainText(/replay/i);
+    await expect(page.getByTestId('topbar-flight-count')).toContainText(/FLT: [1-9]/);
+    await expect(page.getByTestId('topbar-ship-count')).toContainText(/SHP: [1-9]/);
 
     // 4. Inspect ISS (25544) to exercise worker orbit prediction (90 min / 180 pts) + Inspector HUD
     await page.getByTestId('quick-select-25544').click();
@@ -60,7 +103,7 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
     await expect(page.getByTestId('inspector-velocity')).toContainText('km/s');
     await expect(page.getByTestId('inspector-orbit-status')).toContainText('+90 MIN (180 PTS)');
 
-    // Allow a couple of animation frames so WebGL renders Earth + atmosphere + ISS orbit
+    // Allow a couple of animation frames so WebGL renders Earth + atmosphere + satellites + flights + ships
     await page.evaluate(
       () =>
         new Promise<void>((done) => {
@@ -87,7 +130,6 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
       let sampled = 0;
       let nonBlack = 0;
       let nonBackground = 0;
-      // Stride by 4 pixels for fast deterministic scan across entire canvas
       for (let y = 0; y < height; y += 4) {
         for (let x = 0; x < width; x += 4) {
           const i = (y * width + x) * 4;
@@ -98,7 +140,6 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
           if (r > 5 || g > 5 || b > 5) {
             nonBlack += 1;
           }
-          // Background void is #020617 (rgb 2, 6, 23); globe/atmosphere/satellites differ substantially
           if (Math.abs(r - 2) + Math.abs(g - 6) + Math.abs(b - 23) > 30) {
             nonBackground += 1;
           }
@@ -111,9 +152,9 @@ test.describe('Meridian Phase 1 browser smoke test', () => {
     expect(pixelStats.nonBlack).toBeGreaterThan(500);
     expect(pixelStats.nonBackground).toBeGreaterThan(500);
 
-    // Capture full HUD + WebGL Earth + ISS orbit screenshot
+    // Capture full HUD + WebGL Earth + Satellites + Flights + Ships screenshot
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
-    await page.screenshot({ path: PHASE1_SCREENSHOT });
+    await page.screenshot({ path: PHASE2_SCREENSHOT });
 
     // 6. Exercise TimeScrubber controls (1000x -> Pause -> LIVE) and verify TopBar reacts
     const topBarMode = page.getByTestId('topbar-sim-mode');

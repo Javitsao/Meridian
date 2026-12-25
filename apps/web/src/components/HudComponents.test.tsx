@@ -111,6 +111,52 @@ describe('Phase 1 HUD Components (AC-07 & AC-08)', () => {
     expect(selectedHtml).toContain('25.03°N');
     expect(selectedHtml).toContain('121.57°E');
     expect(selectedHtml).toContain('+90 MIN (180 PTS)');
+
+    // Dynamic ship & flight telemetry rendering in Inspector + TopBar counts (Phase 2)
+    const shipHtml = renderToStaticMarkup(
+      <InspectorView
+        selectedSatellite={null}
+        selectedEntity={{
+          id: 987_654_321,
+          entityId: 987_654_321,
+          layer: 'ships',
+          callsign: 'EVER99',
+          name: 'EVER GIVEN',
+          originCountry: 'Taiwan',
+          category: 'Container Ship',
+          lat: 24.1,
+          lon: 119.8,
+          alt: 0,
+          heading: 30,
+          speed: 9.5,
+          lastSeenMs: Date.UTC(2026, 11, 26, 12, 0, 0),
+        }}
+        orbitSampleCount={0}
+        onClear={() => {}}
+      />,
+    );
+    expect(shipHtml).toContain('VESSEL TELEMETRY');
+    expect(shipHtml).toContain('EVER GIVEN');
+    expect(shipHtml).toContain('987654321');
+    expect(shipHtml).toContain('SURFACE (0 m)');
+
+    const topBarPhase2Html = renderToStaticMarkup(
+      <TopBarView
+        simTimeMs={Date.UTC(2026, 11, 26, 12, 0, 0)}
+        timeScale={1}
+        paused={false}
+        fps={60}
+        satelliteCount={2500}
+        flightCount={320}
+        shipCount={320}
+        connectionStatus="replay"
+        tleSource="fallback"
+        referenceNowMs={Date.UTC(2026, 11, 26, 12, 0, 0)}
+      />,
+    );
+    expect(topBarPhase2Html).toContain('FLT: 320');
+    expect(topBarPhase2Html).toContain('SHP: 320');
+    expect(topBarPhase2Html).toContain('LINK: replay');
   });
 
   it('renders TimeScrubber controls (Pause, 1x, 10x, 100x, 1000x, LIVE) and advances TopBar UTC clock deterministically (AC-08)', () => {

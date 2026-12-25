@@ -11,6 +11,8 @@ export interface TopBarViewProps {
   paused: boolean;
   fps: number;
   satelliteCount: number;
+  flightCount?: number;
+  shipCount?: number;
   connectionStatus: ConnectionStatus;
   tleSource: TleSourceStatus;
   referenceNowMs?: number;
@@ -22,6 +24,8 @@ export function TopBarView({
   paused,
   fps,
   satelliteCount,
+  flightCount = 0,
+  shipCount = 0,
   connectionStatus,
   tleSource,
   referenceNowMs = Date.now(),
@@ -33,6 +37,13 @@ export function TopBarView({
     : !isLive
       ? 'border-hud-amber/50 bg-hud-amber/15 text-hud-amber'
       : 'border-hud-accent/40 bg-hud-accent/10 text-hud-accent';
+
+  const linkTone =
+    connectionStatus === 'live'
+      ? 'text-emerald-400'
+      : connectionStatus === 'replay'
+        ? 'text-hud-amber'
+        : 'text-slate-400';
 
   return (
     <header
@@ -55,14 +66,20 @@ export function TopBarView({
         <span className="select-text text-slate-100" data-testid="topbar-utc-clock">
           {formatUtcTimestamp(simTimeMs)}
         </span>
-        <span className="text-slate-300" data-testid="topbar-sat-count">
+        <span className="text-sky-300" data-testid="topbar-sat-count">
           SAT: {satelliteCount.toLocaleString('en-US')}
+        </span>
+        <span className="text-amber-300" data-testid="topbar-flight-count">
+          FLT: {flightCount.toLocaleString('en-US')}
+        </span>
+        <span className="text-emerald-300" data-testid="topbar-ship-count">
+          SHP: {shipCount.toLocaleString('en-US')}
         </span>
         <span data-testid="topbar-fps">FPS: {fps}</span>
         <span className="uppercase text-slate-400" data-testid="topbar-tle-source">
           TLE: {tleSource}
         </span>
-        <span className="uppercase text-hud-amber" data-testid="topbar-link-status">
+        <span className={`uppercase ${linkTone}`} data-testid="topbar-link-status">
           LINK: {connectionStatus}
         </span>
       </div>
@@ -76,6 +93,8 @@ export function TopBar() {
   const paused = useMeridianStore((s) => s.paused);
   const fps = useMeridianStore((s) => s.fps);
   const satelliteCount = useMeridianStore((s) => s.satelliteCount);
+  const flightCount = useMeridianStore((s) => s.flightCount);
+  const shipCount = useMeridianStore((s) => s.shipCount);
   const connectionStatus = useMeridianStore((s) => s.connectionStatus);
   const tleSource = useMeridianStore((s) => s.tleSource);
 
@@ -86,6 +105,8 @@ export function TopBar() {
       paused={paused}
       fps={fps}
       satelliteCount={satelliteCount}
+      flightCount={flightCount}
+      shipCount={shipCount}
       connectionStatus={connectionStatus}
       tleSource={tleSource}
     />

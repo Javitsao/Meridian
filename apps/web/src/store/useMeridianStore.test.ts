@@ -119,4 +119,63 @@ describe('useMeridianStore state & simulation controls', () => {
     expect(useMeridianStore.getState().selectedNoradId).toBeNull();
     expect(useMeridianStore.getState().selectedSatellite).toBeNull();
   });
+
+  it('tracks dynamic flight/ship selection, counts, and rejects stale async REST metadata replies', () => {
+    const store = useMeridianStore.getState();
+    store.setFlightCount(320);
+    store.setShipCount(320);
+    expect(useMeridianStore.getState().flightCount).toBe(320);
+    expect(useMeridianStore.getState().shipCount).toBe(320);
+
+    // Selecting a dynamic entity clears any active satellite selection
+    store.selectNoradId(25544);
+    store.selectDynamicEntity('ships', 987_654_321, {
+      id: 987_654_321,
+      entityId: 987_654_321,
+      layer: 'ships',
+      callsign: 'MMSI-987654321',
+      lat: 24.1,
+      lon: 119.8,
+      alt: 0,
+      heading: 30,
+      speed: 9.2,
+      lastSeenMs: 1_700_000_000_000,
+    });
+    expect(useMeridianStore.getState().selectedNoradId).toBeNull();
+    expect(useMeridianStore.getState().selectedEntity?.entityId).toBe(987_654_321);
+
+    // Hydrated metadata matching active key updates cleanly
+    store.setSelectedEntity({
+      id: 987_654_321,
+      entityId: 987_654_321,
+      layer: 'ships',
+      callsign: 'EVER99',
+      name: 'EVER GIVEN',
+      lat: 24.1,
+      lon: 119.8,
+      alt: 0,
+      heading: 30,
+      speed: 9.2,
+      lastSeenMs: 1_700_000_000_000,
+    });
+    expect(useMeridianStore.getState().selectedEntity?.name).toBe('EVER GIVEN');
+
+    // Stale metadata after clearSelection must NOT resurrect selection
+    store.clearSelection();
+    store.setSelectedEntity({
+      id: 987_654_321,
+      entityId: 987_654_321,
+      layer: 'ships',
+      callsign: 'EVER99',
+      name: 'STALE RESURRECT',
+      lat: 24.1,
+      lon: 119.8,
+      alt: 0,
+      heading: 30,
+      speed: 9.2,
+      lastSeenMs: 1_700_000_000_000,
+    });
+    expect(useMeridianStore.getState().selectedEntity).toBeNull();
+    expect(useMeridianStore.getState().selectedEntityKey).toBeNull();
+  });
 });
