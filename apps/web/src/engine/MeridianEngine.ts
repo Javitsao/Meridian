@@ -1,6 +1,15 @@
 import { EARTH_RADIUS_SCENE } from '@meridian/shared';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { FALLBACK_TLE_TEXT } from '../data/fallbackTle';
+import { useMeridianStore } from '../store/useMeridianStore';
+import {
+  createPropagatorWorkerHandler,
+  type PropagatorWorkerRequest,
+  type PropagatorWorkerResponse,
+} from '../workers/propagator.worker';
+import { Earth, type EarthOptions } from './Earth';
+import { SatelliteLayer } from './SatelliteLayer';
 
 export interface RendererLike {
   domElement: HTMLCanvasElement;
@@ -19,26 +28,109 @@ export interface ControlsLike {
   dispose(): void;
 }
 
+export interface SatelliteWorkerLike {
+  onmessage: ((event: { data: PropagatorWorkerResponse }) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+  postMessage(message: PropagatorWorkerRequest): void;
+  terminate(): void;
+}
+
 export interface MeridianEngineOptions {
   container: HTMLElement;
   onFpsSample?: (fps: number) => void;
   onFrameDelta?: (deltaMs: number) => void;
   createRenderer?: () => RendererLike;
   createControls?: (camera: THREE.PerspectiveCamera, domElement: HTMLElement) => ControlsLike;
+  createWorker?: () => SatelliteWorkerLike;
+  /** Optional inline TLE text (skips network fetch when provided, useful in tests). */
+  tleText?: string;
+  /** URL for bundled TLE catalog (defaults to '/data/satellites.tle'). */
+  tleUrl?: string;
+  /** Optional Earth configuration overrides. */
+  earthOptions?: EarthOptions;
 }
 
 export const DEFAULT_CAMERA_NEAR = 0.5;
 export const DEFAULT_CAMERA_FAR = 5000;
 export const DEFAULT_CAMERA_DISTANCE = EARTH_RADIUS_SCENE * 3;
+const CLICK_DRAG_TOLERANCE_PX = 5;
+const ORBIT_REFRESH_SIM_DELTA_MS = 10 * 60_000;
+const HUD_CLOCK_SYNC_INTERVAL_MS = 250;
+
+/**
+ * Fallback in-process worker adapter used when Web Workers are unavailable
+ * (e.g., headless test environments without a custom worker mock).
+ */
+export function createInlineSatelliteWorker(): SatelliteWorkerLike {
+  const adapter: SatelliteWorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage: () => {},
+    terminate: () => {
+      adapter.onmessage = null;
+      adapter.onerror = null;
+    },
+  };
+
+  const handler = createPropagatorWorkerHandler((msg) => {
+    adapter.onmessage?.({ data: msg });
+  });
+
+  adapter.postMessage = (request: PropagatorWorkerRequest) => {
+    handler(request);
+  };
+
+  return adapter;
+}
+
+function createStarfieldBackground(): THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial> {
+  const starCount = 1200;
+  const positions = new Float32Array(starCount * 3);
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  for (let i = 0; i < starCount; i++) {
+    const u = rand() * 2 - 1;
+    const theta = rand() * Math.PI * 2;
+    const sqrtOneMinusU2 = Math.sqrt(Math.max(0, 1 - u * u));
+    const radius = 1900 + rand() * 700;
+    positions[i * 3] = radius * sqrtOneMinusU2 * Math.cos(theta);
+    positions[i * 3 + 1] = radius * u;
+    positions[i * 3 + 2] = radius * sqrtOneMinusU2 * Math.sin(theta);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: 0xcbd5e1,
+    size: 1.5,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0.45,
+    depthWrite: false,
+  });
+
+  const stars = new THREE.Points(geometry, material);
+  stars.name = 'meridian-starfield';
+  stars.frustumCulled = false;
+  return stars;
+}
 
 export class MeridianEngine {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly renderer: RendererLike;
   public readonly controls: ControlsLike;
+  public readonly earth: Earth;
+  public readonly satellites: SatelliteLayer;
 
   private readonly container: HTMLElement;
-  private readonly referenceGlobe: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
+  private readonly starfield: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  private readonly worker: SatelliteWorkerLike;
+  private readonly tleAbortController: AbortController | null;
   private readonly onFpsSample?: (fps: number) => void;
   private readonly onFrameDelta?: (deltaMs: number) => void;
 
@@ -48,6 +140,17 @@ export class MeridianEngine {
   private fpsWindowStartMs = 0;
   private disposed = false;
 
+  private catalogLoaded = false;
+  private propagationInFlight = false;
+  private internalSimTimeMs: number;
+  private lastFlushedSimTimeMs: number;
+  private hudSyncAccumRealMs = 0;
+  private lastPropagatedSimTimeMs = Number.NaN;
+  private lastOrbitPredictedSimTimeMs = Number.NaN;
+  private syncedSelectedNoradId: number | null = null;
+
+  private pointerDownPos: { x: number; y: number; button: number } | null = null;
+
   private readonly handleResize = (): void => {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth);
@@ -55,6 +158,9 @@ export class MeridianEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    this.renderer.setPixelRatio(dpr);
+    this.satellites.setPixelRatio(dpr);
   };
 
   private readonly handleContextLost = (event: Event): void => {
@@ -68,6 +174,103 @@ export class MeridianEngine {
     }
   };
 
+  private readonly handlePointerDown = (event: Event): void => {
+    if (this.disposed) return;
+    const pointer = event as PointerEvent;
+    this.pointerDownPos = {
+      x: pointer.clientX,
+      y: pointer.clientY,
+      button: pointer.button ?? 0,
+    };
+  };
+
+  /**
+   * Click-only picking handler: verifies pointer movement <= 5px so dragging
+   * OrbitControls never triggers spurious selections, and never runs on pointermove.
+   */
+  private readonly handlePointerUp = (event: Event): void => {
+    if (this.disposed || !this.pointerDownPos) return;
+    const pointer = event as PointerEvent;
+    const down = this.pointerDownPos;
+    this.pointerDownPos = null;
+
+    if (down.button !== 0 || (pointer.button ?? 0) !== 0) return;
+
+    const dragDist = Math.hypot(pointer.clientX - down.x, pointer.clientY - down.y);
+    if (dragDist > CLICK_DRAG_TOLERANCE_PX) return;
+
+    const rect =
+      typeof this.renderer.domElement.getBoundingClientRect === 'function'
+        ? this.renderer.domElement.getBoundingClientRect()
+        : {
+            left: 0,
+            top: 0,
+            width: Math.max(1, this.container.clientWidth),
+            height: Math.max(1, this.container.clientHeight),
+          };
+
+    const localX = pointer.clientX - rect.left;
+    const localY = pointer.clientY - rect.top;
+    const width = Math.max(1, rect.width || this.container.clientWidth);
+    const height = Math.max(1, rect.height || this.container.clientHeight);
+
+    const hit = this.satellites.pickAtScreenPoint(localX, localY, width, height, this.camera, 16);
+    if (hit) {
+      this.selectSatelliteByNoradId(hit.meta.noradId, false);
+    } else {
+      this.clearSelection();
+    }
+  };
+
+  private readonly handleWorkerMessage = (event: { data: PropagatorWorkerResponse }): void => {
+    if (this.disposed) return;
+    const msg = event.data;
+
+    switch (msg.type) {
+      case 'CATALOG_LOADED': {
+        this.catalogLoaded = true;
+        this.satellites.setCatalog(msg.summaries);
+        useMeridianStore.getState().setSatelliteCount(msg.count);
+
+        const state = useMeridianStore.getState();
+        if (state.selectedNoradId !== null) {
+          this.syncSelectionFromStore(state.selectedNoradId, state.simTimeMs);
+        }
+        this.requestPropagation(state.simTimeMs);
+        return;
+      }
+
+      case 'POSITIONS': {
+        this.propagationInFlight = false;
+        this.satellites.updatePositions(msg.positions, msg.count);
+        if (
+          msg.selectedTelemetry &&
+          this.syncedSelectedNoradId !== null &&
+          msg.selectedTelemetry.noradId === this.syncedSelectedNoradId
+        ) {
+          useMeridianStore.getState().setSelectedSatellite(msg.selectedTelemetry);
+        }
+        return;
+      }
+
+      case 'ORBIT_TRAJECTORY': {
+        if (this.syncedSelectedNoradId !== msg.noradId) return;
+        this.satellites.setOrbitTrajectory(msg.points, msg.sampleCount);
+        const store = useMeridianStore.getState();
+        store.setOrbitSampleCount(msg.sampleCount);
+        if (msg.telemetry) {
+          store.setSelectedSatellite(msg.telemetry);
+        }
+        return;
+      }
+
+      case 'ERROR': {
+        this.propagationInFlight = false;
+        return;
+      }
+    }
+  };
+
   constructor(options: MeridianEngineOptions) {
     this.container = options.container;
     this.onFpsSample = options.onFpsSample;
@@ -75,6 +278,9 @@ export class MeridianEngine {
 
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
+    const initialSimTimeMs = useMeridianStore.getState().simTimeMs;
+    this.internalSimTimeMs = initialSimTimeMs;
+    this.lastFlushedSimTimeMs = initialSimTimeMs;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#020617');
@@ -85,7 +291,9 @@ export class MeridianEngine {
       DEFAULT_CAMERA_NEAR,
       DEFAULT_CAMERA_FAR,
     );
-    this.camera.position.set(0, 0, DEFAULT_CAMERA_DISTANCE);
+    // Initial vantage overlooking Asia-Pacific & Eurasia at distance = 3 * R (300)
+    this.camera.position.set(125, 105, 252).setLength(DEFAULT_CAMERA_DISTANCE);
+    this.camera.lookAt(0, 0, 0);
 
     this.renderer =
       options.createRenderer?.() ??
@@ -107,23 +315,230 @@ export class MeridianEngine {
     this.controls.minDistance = EARTH_RADIUS_SCENE * 1.15;
     this.controls.maxDistance = EARTH_RADIUS_SCENE * 8;
 
-    // Phase 0 placeholder reference sphere (replaced by Earth.ts shaders in Phase 1).
-    const globeGeo = new THREE.SphereGeometry(EARTH_RADIUS_SCENE, 48, 32);
-    const globeMat = new THREE.MeshBasicMaterial({
-      color: 0x0ea5e9,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.25,
+    this.starfield = createStarfieldBackground();
+    this.scene.add(this.starfield);
+
+    this.earth = new Earth({
+      initialSimTimeMs,
+      ...options.earthOptions,
     });
-    this.referenceGlobe = new THREE.Mesh(globeGeo, globeMat);
-    this.referenceGlobe.name = 'meridian-reference-globe';
-    this.scene.add(this.referenceGlobe);
+    this.scene.add(this.earth.group);
+
+    this.satellites = new SatelliteLayer(dpr);
+    this.scene.add(this.satellites.group);
+
+    this.worker = this.initWorker(options.createWorker);
+    this.worker.onmessage = this.handleWorkerMessage;
+    this.worker.onerror = () => {
+      this.propagationInFlight = false;
+    };
+
+    this.tleAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.loadTleCatalog(options.tleText, options.tleUrl ?? '/data/satellites.tle');
 
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', this.handleResize);
     }
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
+  }
+
+  private initWorker(customFactory?: () => SatelliteWorkerLike): SatelliteWorkerLike {
+    if (customFactory) return customFactory();
+    if (typeof Worker !== 'undefined') {
+      try {
+        return new Worker(new URL('../workers/propagator.worker.ts', import.meta.url), {
+          type: 'module',
+        }) as unknown as SatelliteWorkerLike;
+      } catch {
+        return createInlineSatelliteWorker();
+      }
+    }
+    return createInlineSatelliteWorker();
+  }
+
+  private loadTleCatalog(inlineTleText: string | undefined, tleUrl: string): void {
+    if (typeof inlineTleText === 'string') {
+      useMeridianStore.getState().setTleSource('bundled');
+      this.worker.postMessage({ type: 'LOAD_TLE', tleText: inlineTleText });
+      return;
+    }
+
+    if (typeof fetch !== 'function' || typeof window === 'undefined') {
+      useMeridianStore.getState().setTleSource('fallback');
+      this.worker.postMessage({ type: 'LOAD_TLE', tleText: FALLBACK_TLE_TEXT });
+      return;
+    }
+
+    const signal = this.tleAbortController?.signal;
+    fetch(tleUrl, { signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+      })
+      .then((text) => {
+        if (this.disposed) return;
+        const payload = text.trim().length > 0 ? text : FALLBACK_TLE_TEXT;
+        useMeridianStore.getState().setTleSource(payload === text ? 'bundled' : 'fallback');
+        this.worker.postMessage({ type: 'LOAD_TLE', tleText: payload });
+      })
+      .catch(() => {
+        if (this.disposed) return;
+        useMeridianStore.getState().setTleSource('fallback');
+        this.worker.postMessage({ type: 'LOAD_TLE', tleText: FALLBACK_TLE_TEXT });
+      });
+  }
+
+  private requestPropagation(simTimeMs: number): void {
+    if (this.disposed || !this.catalogLoaded || this.propagationInFlight) return;
+    this.propagationInFlight = true;
+    this.lastPropagatedSimTimeMs = simTimeMs;
+    this.worker.postMessage({
+      type: 'PROPAGATE',
+      timestampMs: simTimeMs,
+      selectedIndex: this.satellites.getSelectedIndex(),
+    });
+  }
+
+  private requestOrbitPrediction(index: number, simTimeMs: number): void {
+    if (this.disposed || !this.catalogLoaded) return;
+    this.lastOrbitPredictedSimTimeMs = simTimeMs;
+    this.worker.postMessage({
+      type: 'PREDICT_ORBIT',
+      index,
+      timestampMs: simTimeMs,
+      durationMin: 90,
+      steps: 180,
+    });
+  }
+
+  private syncSelectionFromStore(noradId: number | null, simTimeMs: number): void {
+    if (noradId === this.syncedSelectedNoradId) return;
+    this.syncedSelectedNoradId = noradId;
+
+    if (noradId === null) {
+      this.satellites.selectByIndex(null);
+      this.lastOrbitPredictedSimTimeMs = Number.NaN;
+      return;
+    }
+
+    const meta = this.satellites.selectByNoradId(noradId);
+    if (!meta) return;
+    this.requestOrbitPrediction(meta.index, simTimeMs);
+    this.propagationInFlight = false;
+    this.requestPropagation(simTimeMs);
+  }
+
+  /**
+   * Programmatically select a satellite by NORAD ID (e.g. ISS 25544),
+   * trigger its 90-minute predicted orbit, and optionally orient the camera
+   * toward the satellite's hemisphere while preserving free OrbitControls.
+   */
+  public selectSatelliteByNoradId(noradId: number, focusCamera = false): boolean {
+    if (this.disposed || !this.catalogLoaded) return false;
+    const meta = this.satellites.selectByNoradId(noradId);
+    if (!meta) return false;
+
+    const store = useMeridianStore.getState();
+    const activeSimTimeMs = this.syncInternalClockFromStore(store.simTimeMs);
+    this.syncedSelectedNoradId = noradId;
+    store.selectNoradId(noradId);
+
+    this.requestOrbitPrediction(meta.index, activeSimTimeMs);
+    this.propagationInFlight = false;
+    this.requestPropagation(activeSimTimeMs);
+
+    if (focusCamera) {
+      const satPos = this.satellites.getSatellitePosition(meta.index);
+      if (satPos) {
+        const currentDist = Math.max(
+          EARTH_RADIUS_SCENE * 1.8,
+          Math.min(EARTH_RADIUS_SCENE * 4.5, this.camera.position.length()),
+        );
+        this.camera.position.copy(satPos).normalize().multiplyScalar(currentDist);
+        this.camera.lookAt(0, 0, 0);
+        this.controls.update();
+      }
+    }
+
+    return true;
+  }
+
+  public clearSelection(): void {
+    if (this.disposed) return;
+    this.syncedSelectedNoradId = null;
+    this.satellites.selectByIndex(null);
+    this.lastOrbitPredictedSimTimeMs = Number.NaN;
+    useMeridianStore.getState().clearSelection();
+  }
+
+  private syncInternalClockFromStore(storeSimTimeMs: number): number {
+    if (storeSimTimeMs !== this.lastFlushedSimTimeMs) {
+      this.internalSimTimeMs = storeSimTimeMs;
+      this.lastFlushedSimTimeMs = storeSimTimeMs;
+      this.hudSyncAccumRealMs = 0;
+    }
+    return this.internalSimTimeMs;
+  }
+
+  /**
+   * Execute one deterministic simulation and render step. Invoked automatically
+   * by the RAF loop and directly callable in unit tests.
+   */
+  public stepFrame(deltaRealMs: number): void {
+    if (this.disposed) return;
+
+    const safeDeltaMs = Number.isFinite(deltaRealMs) && deltaRealMs > 0 ? deltaRealMs : 0;
+    const preState = useMeridianStore.getState();
+    let simTimeMs = this.syncInternalClockFromStore(preState.simTimeMs);
+    const deltaSimMs = preState.paused ? 0 : safeDeltaMs * preState.timeScale;
+
+    if (this.onFrameDelta) {
+      this.onFrameDelta(safeDeltaMs);
+      simTimeMs = this.syncInternalClockFromStore(useMeridianStore.getState().simTimeMs);
+    } else if (deltaSimMs > 0) {
+      simTimeMs += deltaSimMs;
+      this.internalSimTimeMs = simTimeMs;
+      this.hudSyncAccumRealMs += safeDeltaMs;
+
+      const displayedSecondChanged =
+        Math.floor(simTimeMs / 1000) !== Math.floor(this.lastFlushedSimTimeMs / 1000);
+      if (
+        this.hudSyncAccumRealMs >= HUD_CLOCK_SYNC_INTERVAL_MS ||
+        displayedSecondChanged
+      ) {
+        this.lastFlushedSimTimeMs = simTimeMs;
+        this.hudSyncAccumRealMs = 0;
+        useMeridianStore.getState().setSimTimeMs(simTimeMs);
+      }
+    }
+
+    const state = useMeridianStore.getState();
+    this.earth.update(simTimeMs, deltaSimMs, state.layers.clouds);
+    this.satellites.setVisible(state.layers.satellites);
+
+    if (this.catalogLoaded) {
+      this.syncSelectionFromStore(state.selectedNoradId, simTimeMs);
+
+      const timeChanged = simTimeMs !== this.lastPropagatedSimTimeMs;
+      if (timeChanged) {
+        this.requestPropagation(simTimeMs);
+      }
+
+      const selectedIdx = this.satellites.getSelectedIndex();
+      if (
+        selectedIdx !== null &&
+        (!Number.isFinite(this.lastOrbitPredictedSimTimeMs) ||
+          Math.abs(simTimeMs - this.lastOrbitPredictedSimTimeMs) >= ORBIT_REFRESH_SIM_DELTA_MS)
+      ) {
+        this.requestOrbitPrediction(selectedIdx, simTimeMs);
+      }
+    }
+
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
   }
 
   public start(): void {
@@ -137,12 +552,10 @@ export class MeridianEngine {
     const tick = (nowMs: number): void => {
       if (this.disposed) return;
 
-      const deltaMs = Math.max(0, nowMs - this.lastFrameTimeMs);
+      const deltaMs = Math.max(0, Math.min(250, nowMs - this.lastFrameTimeMs));
       this.lastFrameTimeMs = nowMs;
 
-      this.onFrameDelta?.(deltaMs);
-      this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.stepFrame(deltaMs);
 
       this.fpsFrames += 1;
       const elapsedMs = nowMs - this.fpsWindowStartMs;
@@ -175,6 +588,11 @@ export class MeridianEngine {
     this.disposed = true;
     this.stop();
 
+    this.tleAbortController?.abort();
+    this.worker.onmessage = null;
+    this.worker.onerror = null;
+    this.worker.terminate();
+
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', this.handleResize);
     }
@@ -183,11 +601,17 @@ export class MeridianEngine {
       'webglcontextrestored',
       this.handleContextRestored,
     );
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
 
     this.controls.dispose();
-    this.referenceGlobe.geometry.dispose();
-    this.referenceGlobe.material.dispose();
-    this.scene.remove(this.referenceGlobe);
+    this.scene.remove(this.earth.group);
+    this.earth.dispose();
+    this.scene.remove(this.satellites.group);
+    this.satellites.dispose();
+    this.scene.remove(this.starfield);
+    this.starfield.geometry.dispose();
+    this.starfield.material.dispose();
     this.renderer.dispose();
 
     if (this.renderer.domElement.parentNode === this.container) {

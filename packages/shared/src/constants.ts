@@ -1,6 +1,21 @@
 export const EARTH_RADIUS_KM = 6371.0;
 export const EARTH_RADIUS_SCENE = 100.0;
 
+/** Radial clearances above EARTH_RADIUS_SCENE (100.0) to prevent z-fighting. */
+export const EARTH_RADIUS_CABLES = 100.08;
+export const EARTH_RADIUS_SHIPS = 100.12;
+export const EARTH_RADIUS_EARTHQUAKES = 100.15;
+export const EARTH_RADIUS_FLIGHTS_BASE = 100.35;
+export const EARTH_RADIUS_CLOUDS = 100.6;
+export const EARTH_RADIUS_ATMOSPHERE = 102.5;
+
+/** Default longitude UV offset in degrees aligned with equirectangular textures. */
+export const UV_LON_OFFSET_DEG = 0;
+
+/** Simulation speed multipliers supported by TimeScrubber. */
+export const TIME_SCALE_PRESETS = Object.freeze([1, 10, 100, 1000] as const);
+export type TimeScalePreset = (typeof TIME_SCALE_PRESETS)[number];
+
 /** Little-endian ASCII "MR" (Meridian) frame header magic. */
 export const BINARY_MAGIC = 0x4d52;
 export const BINARY_PROTOCOL_VERSION = 1;

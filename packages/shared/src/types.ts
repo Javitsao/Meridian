@@ -49,6 +49,44 @@ export interface SatelliteSummary {
   group?: string;
 }
 
+export interface CartesianPoint {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface GeodeticPoint {
+  /** Latitude in degrees [-90, 90]. */
+  lat: number;
+  /** Longitude in degrees [-180, 180]. */
+  lon: number;
+  /** Altitude in kilometers above mean Earth radius. */
+  altKm: number;
+}
+
+export interface SubsolarPoint {
+  /** Subsolar latitude (solar declination) in degrees [-23.5, 23.5]. */
+  lat: number;
+  /** Subsolar longitude in degrees [-180, 180]. */
+  lon: number;
+  /** Unit direction vector in Three.js right-handed Y-up space pointing toward the Sun. */
+  direction: CartesianPoint;
+}
+
+export type OrbitalRegime = 'LEO' | 'MEO' | 'GEO' | 'HEO';
+
+export interface SatelliteTelemetry {
+  noradId: number;
+  name: string;
+  group: string;
+  regime: OrbitalRegime;
+  lat: number;
+  lon: number;
+  altKm: number;
+  velocityKmS: number;
+  timestampMs: number;
+}
+
 export interface EarthquakeEvent {
   id: string;
   lat: number;

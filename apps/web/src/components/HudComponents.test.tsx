@@ -1,0 +1,192 @@
+import type { SatelliteTelemetry } from '@meridian/shared';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useMeridianStore } from '../store/useMeridianStore';
+import { Inspector, InspectorView } from './Inspector';
+import {
+  TimeScrubber,
+  TimeScrubberView,
+  createTimeScrubberHandlers,
+  formatSimOffset,
+} from './TimeScrubber';
+import { TopBar, TopBarView, formatUtcTimestamp } from './TopBar';
+
+const ISS_TELEMETRY: SatelliteTelemetry = {
+  noradId: 25544,
+  name: 'ISS (ZARYA)',
+  group: 'STATIONS',
+  regime: 'LEO',
+  lat: 25.033,
+  lon: 121.5654,
+  altKm: 420.4,
+  velocityKmS: 7.66,
+  timestampMs: Date.UTC(2026, 11, 26, 12, 0, 0),
+};
+
+function renderTopBarFromStore(): string {
+  const s = useMeridianStore.getState();
+  return renderToStaticMarkup(
+    <TopBarView
+      simTimeMs={s.simTimeMs}
+      timeScale={s.timeScale}
+      paused={s.paused}
+      fps={s.fps}
+      satelliteCount={s.satelliteCount}
+      connectionStatus={s.connectionStatus}
+      tleSource={s.tleSource}
+    />,
+  );
+}
+
+function renderInspectorFromStore(onQuickSelect?: (noradId: number) => void): string {
+  const s = useMeridianStore.getState();
+  return renderToStaticMarkup(
+    <InspectorView
+      selectedSatellite={s.selectedSatellite}
+      orbitSampleCount={s.orbitSampleCount}
+      onClear={s.clearSelection}
+      onQuickSelect={onQuickSelect}
+    />,
+  );
+}
+
+function renderTimeScrubberFromStore(): string {
+  const s = useMeridianStore.getState();
+  const handlers = createTimeScrubberHandlers(useMeridianStore);
+  return renderToStaticMarkup(
+    <TimeScrubberView
+      paused={s.paused}
+      timeScale={s.timeScale}
+      simTimeMs={s.simTimeMs}
+      referenceNowMs={Date.now()}
+      {...handlers}
+    />,
+  );
+}
+
+describe('Phase 1 HUD Components (AC-07 & AC-08)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T12:00:00.000Z'));
+    useMeridianStore.setState({
+      fps: 60,
+      connectionStatus: 'offline',
+      tleSource: 'bundled',
+      satelliteCount: 2500,
+      simTimeMs: Date.UTC(2026, 11, 26, 12, 0, 0),
+      timeScale: 1,
+      paused: false,
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('mounts connected Zustand HUD components cleanly with zero errors', () => {
+    expect(renderToStaticMarkup(<TopBar />)).toContain('MERIDIAN');
+    expect(renderToStaticMarkup(<Inspector onQuickSelect={() => {}} />)).toContain('INSPECTOR');
+    expect(renderToStaticMarkup(<TimeScrubber />)).toContain('LIVE');
+  });
+
+  it('renders Inspector with ISS Name, NORAD ID, Altitude (km), Velocity (km/s), and 90-min orbit status (AC-07)', () => {
+    // Standby state when no target is selected
+    const standbyHtml = renderInspectorFromStore(() => {});
+    expect(standbyHtml).toContain('STANDBY');
+    expect(standbyHtml).toContain('ISS (25544)');
+
+    // Selected ISS state
+    useMeridianStore.getState().selectNoradId(25544);
+    useMeridianStore.getState().setSelectedSatellite(ISS_TELEMETRY);
+    useMeridianStore.getState().setOrbitSampleCount(180);
+
+    const selectedHtml = renderInspectorFromStore();
+    expect(selectedHtml).toContain('ISS (ZARYA)');
+    expect(selectedHtml).toContain('25544');
+    expect(selectedHtml).toContain('420.4 km');
+    expect(selectedHtml).toContain('7.66 km/s');
+    expect(selectedHtml).toContain('25.03°N');
+    expect(selectedHtml).toContain('121.57°E');
+    expect(selectedHtml).toContain('+90 MIN (180 PTS)');
+  });
+
+  it('renders TimeScrubber controls (Pause, 1x, 10x, 100x, 1000x, LIVE) and advances TopBar UTC clock deterministically (AC-08)', () => {
+    const handlers = createTimeScrubberHandlers(useMeridianStore);
+
+    // Initial LIVE markup includes all required controls
+    const initialHtml = renderTimeScrubberFromStore();
+    expect(initialHtml).toContain('PAUSE');
+    expect(initialHtml).toContain('1x');
+    expect(initialHtml).toContain('10x');
+    expect(initialHtml).toContain('100x');
+    expect(initialHtml).toContain('1000x');
+    expect(initialHtml).toContain('LIVE');
+
+    // Simulate a 1-second timer tick loop advancing simulation clock
+    const interval = setInterval(() => {
+      useMeridianStore.getState().advanceSimTime(1000);
+    }, 1000);
+
+    // 1x: 5 real seconds -> +5 sim seconds
+    handlers.onSelectScale(1);
+    vi.advanceTimersByTime(5000);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:00:05 UTC',
+    );
+    expect(renderTopBarFromStore()).toContain('2026-12-26 12:00:05 UTC');
+
+    // 10x: 3 real seconds -> +30 sim seconds
+    handlers.onSelectScale(10);
+    vi.advanceTimersByTime(3000);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:00:35 UTC',
+    );
+    expect(renderTopBarFromStore()).toContain('SIM 10x');
+
+    // 100x: 2 real seconds -> +200 sim seconds (+3m 20s)
+    handlers.onSelectScale(100);
+    vi.advanceTimersByTime(2000);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:03:55 UTC',
+    );
+
+    // 1000x: 3 real seconds -> +3000 sim seconds (+50m)
+    handlers.onSelectScale(1000);
+    vi.advanceTimersByTime(3000);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:53:55 UTC',
+    );
+    expect(renderTopBarFromStore()).toContain('2026-12-26 12:53:55 UTC');
+
+    // Returning to 1x while still ~53 minutes ahead of real wall clock shows SIM 1x (not LIVE)
+    handlers.onSelectScale(1);
+    expect(renderTopBarFromStore()).toContain('SIM 1x');
+
+    // Pause (0x): 10 real seconds -> simTimeMs stays frozen
+    handlers.onTogglePause();
+    expect(renderTimeScrubberFromStore()).toContain('RESUME');
+    expect(renderTopBarFromStore()).toContain('PAUSED');
+    vi.advanceTimersByTime(10_000);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:53:55 UTC',
+    );
+
+    // LIVE reset snaps back to current fake system UTC time (12:00:23 UTC) and resumes LIVE 1x
+    handlers.onResetLive();
+    expect(useMeridianStore.getState().paused).toBe(false);
+    expect(useMeridianStore.getState().timeScale).toBe(1);
+    expect(formatUtcTimestamp(useMeridianStore.getState().simTimeMs)).toBe(
+      '2026-12-26 12:00:23 UTC',
+    );
+    expect(formatSimOffset(useMeridianStore.getState().simTimeMs, Date.now())).toBe('SYNCED');
+    const liveTopBarHtml = renderTopBarFromStore();
+    expect(liveTopBarHtml).toContain('LIVE');
+    expect(liveTopBarHtml).toContain('2026-12-26 12:00:23 UTC');
+    expect(liveTopBarHtml).toContain('SAT: 2,500');
+
+    clearInterval(interval);
+  });
+});

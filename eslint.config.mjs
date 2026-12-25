@@ -5,16 +5,29 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**'],
+    ignores: [
+      '**/dist/**',
+      '**/node_modules/**',
+      '**/coverage/**',
+      'e2e-screenshots/**',
+      'playwright-report/**',
+      'test-results/**',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['packages/shared/src/**/*.ts', 'apps/server/src/**/*.ts', '**/*.config.{js,mjs,ts}'],
+    files: [
+      'packages/shared/src/**/*.ts',
+      'apps/server/src/**/*.ts',
+      'e2e/**/*.ts',
+      '**/*.config.{js,mjs,ts}',
+    ],
     languageOptions: {
       ecmaVersion: 2022,
       globals: {
         ...globals.node,
+        ...globals.browser,
       },
     },
   },

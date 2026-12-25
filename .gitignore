@@ -8,6 +8,11 @@ build/
 coverage/
 *.tsbuildinfo
 
+# Playwright E2E outputs
+e2e-screenshots/
+playwright-report/
+test-results/
+
 # Environment & local caches
 .env
 .env.local
@@ -26,3 +31,4 @@ pnpm-debug.log*
 .DS_Store
 .vscode/*
 !.vscode/extensions.json
+.agents/autopilot/

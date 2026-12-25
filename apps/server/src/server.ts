@@ -2,23 +2,23 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import type { HealthResponse, WsStatusMessage } from '@meridian/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { loadConfig, type ServerConfig } from './config.js';
+import { loadConfig, normalizeServerConfig, type ServerConfig } from './config.js';
 
 export interface BuildServerOptions {
   config?: Partial<ServerConfig>;
   logger?: boolean;
 }
 
-export async function buildServer(options: BuildServerOptions = {}): Promise<FastifyInstance> {
+export async function buildServer(
+  options?: BuildServerOptions | null,
+): Promise<FastifyInstance> {
+  const safeOptions = options ?? {};
   const baseConfig = loadConfig();
-  const config: ServerConfig = {
-    ...baseConfig,
-    ...options.config,
-  };
+  const config = normalizeServerConfig(safeOptions.config, baseConfig);
 
   const startedAtMs = Date.now();
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: safeOptions.logger ?? false,
   });
 
   await app.register(cors, { origin: true });
@@ -30,6 +30,14 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     ships: 0,
     earthquakes: 0,
   };
+
+  app.get('/', async () => ({
+    service: 'meridian-server',
+    status: 'ok',
+    mode: config.mode,
+    health: '/api/health',
+    websocket: '/ws/telemetry',
+  }));
 
   app.get('/api/health', async (): Promise<HealthResponse> => {
     return {

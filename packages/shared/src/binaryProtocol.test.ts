@@ -128,5 +128,80 @@ describe('binary telemetry protocol (AC-02)', () => {
         entities: [{ entityId: -1, lat: 0, lon: 0, alt: 0, heading: 0, speed: 0 }],
       }),
     ).toThrow(BinaryProtocolError);
+
+    // Invalid layer string must fail fast on encode (never emit corrupt layer=0 frames)
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'satellites' as unknown as 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [],
+      }),
+    ).toThrow(BinaryProtocolError);
+
+    // Non-finite or out-of-range coordinates must be rejected on encode and decode
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: Number.NaN,
+        entities: [],
+      }),
+    ).toThrow(BinaryProtocolError);
+
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: Number.NaN, lon: 0, alt: 0, heading: 0, speed: 0 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: 120, lon: 0, alt: 0, heading: 0, speed: 0 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+
+    expect(() =>
+      encodeTelemetryFrame({
+        layer: 'flights',
+        timestampMs: 1_766_700_000_000,
+        entities: [{ entityId: 1, lat: 0, lon: 0, alt: 0, heading: 0, speed: -5 }],
+      }),
+    ).toThrow(BinaryProtocolError);
+
+    // Malformed raw binary payload containing NaN float32 must be rejected on decode
+    const oneEntity = encodeTelemetryFrame({
+      layer: 'flights',
+      timestampMs: 1_766_700_000_000,
+      entities: [{ entityId: 7, lat: 10, lon: 20, alt: 1000, heading: 90, speed: 100 }],
+    });
+    const nanCorrupted = oneEntity.slice(0);
+    new DataView(nanCorrupted).setFloat32(BINARY_HEADER_BYTES + 4, Number.NaN, true);
+    expect(() => decodeTelemetryFrame(nanCorrupted)).toThrow(BinaryProtocolError);
+
+    // Non-buffer inputs must throw BinaryProtocolError (not raw TypeError)
+    expect(() => decodeTelemetryFrame(null as unknown as ArrayBuffer)).toThrow(BinaryProtocolError);
+  });
+
+  it('decodes Uint8Array, DataView, and pooled Buffer slices with non-zero byteOffset', () => {
+    const encoded = encodeTelemetryFrame({
+      layer: 'ships',
+      timestampMs: 1_766_700_000_000,
+      entities: [
+        { entityId: 987_654_321, lat: 25.033, lon: 121.5654, alt: 0, heading: 90, speed: 10 },
+      ],
+    });
+
+    const slab = new ArrayBuffer(13 + encoded.byteLength + 17);
+    new Uint8Array(slab).fill(0xaa);
+    new Uint8Array(slab).set(new Uint8Array(encoded), 13);
+
+    const slicedUint8 = new Uint8Array(slab, 13, encoded.byteLength);
+    const slicedDataView = new DataView(slab, 13, encoded.byteLength);
+
+    expect(decodeTelemetryFrame(slicedUint8).entities[0]?.entityId).toBe(987_654_321);
+    expect(decodeTelemetryFrame(slicedDataView).entities[0]?.entityId).toBe(987_654_321);
   });
 });

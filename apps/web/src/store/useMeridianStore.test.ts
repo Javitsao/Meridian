@@ -1,14 +1,19 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useMeridianStore } from './useMeridianStore';
 
-describe('useMeridianStore baseline', () => {
+describe('useMeridianStore state & simulation controls', () => {
   beforeEach(() => {
     useMeridianStore.setState({
       fps: 0,
       connectionStatus: 'offline',
+      tleSource: 'loading',
+      satelliteCount: 0,
       simTimeMs: 1_700_000_000_000,
       timeScale: 1,
       paused: false,
+      selectedNoradId: null,
+      selectedSatellite: null,
+      orbitSampleCount: 0,
       layers: {
         satellites: true,
         flights: true,
@@ -20,15 +25,32 @@ describe('useMeridianStore baseline', () => {
     });
   });
 
-  it('advances simulation time according to timeScale and respects pause', () => {
+  it('advances simulation time at 0x (paused), 1x, 10x, 100x, 1000x and resets via LIVE (AC-08)', () => {
     const store = useMeridianStore.getState();
+
+    store.advanceSimTime(1000);
+    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_000_001_000);
+
+    store.setTimeScale(10);
+    store.advanceSimTime(1000);
+    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_000_011_000);
+
     store.setTimeScale(100);
     store.advanceSimTime(500);
-    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_000_050_000);
+    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_000_061_000);
+
+    store.setTimeScale(1000);
+    store.advanceSimTime(1000);
+    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_001_061_000);
 
     store.setPaused(true);
-    store.advanceSimTime(500);
-    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_000_050_000);
+    store.advanceSimTime(5000);
+    expect(useMeridianStore.getState().simTimeMs).toBe(1_700_001_061_000);
+
+    // Reject invalid negative or NaN time scales without corrupting state
+    store.setTimeScale(-10);
+    store.setTimeScale(Number.NaN);
+    expect(useMeridianStore.getState().timeScale).toBe(1000);
 
     store.resetToLiveTime(1_766_700_000_000);
     expect(useMeridianStore.getState().simTimeMs).toBe(1_766_700_000_000);
@@ -42,5 +64,59 @@ describe('useMeridianStore baseline', () => {
     expect(layers.satellites).toBe(false);
     expect(layers.flights).toBe(true);
     expect(layers.ships).toBe(true);
+  });
+
+  it('tracks selected satellite telemetry and ignores stale updates after clearSelection', () => {
+    const store = useMeridianStore.getState();
+    store.selectNoradId(25544);
+    store.setSelectedSatellite({
+      noradId: 25544,
+      name: 'ISS (ZARYA)',
+      group: 'STATIONS',
+      regime: 'LEO',
+      lat: 25.03,
+      lon: 121.56,
+      altKm: 420.5,
+      velocityKmS: 7.66,
+      timestampMs: 1_700_000_000_000,
+    });
+    store.setOrbitSampleCount(180);
+
+    expect(useMeridianStore.getState().selectedSatellite?.noradId).toBe(25544);
+    expect(useMeridianStore.getState().orbitSampleCount).toBe(180);
+
+    // Stale telemetry for another NORAD ID is ignored while 25544 is selected
+    store.setSelectedSatellite({
+      noradId: 99999,
+      name: 'STALE',
+      group: 'ACTIVE',
+      regime: 'LEO',
+      lat: 0,
+      lon: 0,
+      altKm: 500,
+      velocityKmS: 7.5,
+      timestampMs: 1_700_000_000_000,
+    });
+    expect(useMeridianStore.getState().selectedSatellite?.noradId).toBe(25544);
+
+    store.clearSelection();
+    expect(useMeridianStore.getState().selectedNoradId).toBeNull();
+    expect(useMeridianStore.getState().selectedSatellite).toBeNull();
+    expect(useMeridianStore.getState().orbitSampleCount).toBe(0);
+
+    // Stale async worker telemetry arriving AFTER clearSelection must NOT resurrect selection
+    store.setSelectedSatellite({
+      noradId: 25544,
+      name: 'ISS (ZARYA)',
+      group: 'STATIONS',
+      regime: 'LEO',
+      lat: 25.03,
+      lon: 121.56,
+      altKm: 420.5,
+      velocityKmS: 7.66,
+      timestampMs: 1_700_000_001_000,
+    });
+    expect(useMeridianStore.getState().selectedNoradId).toBeNull();
+    expect(useMeridianStore.getState().selectedSatellite).toBeNull();
   });
 });
