@@ -49,14 +49,16 @@ export class CelesTrakCollector implements TelemetryCollector<TleSnapshot> {
   public readonly minIntervalMs: number;
 
   private readonly url: string;
-  private readonly enableUpstream: boolean;
+  private enableUpstream: boolean;
   private readonly cacheFilePath: string | null;
   private readonly cacheMetaPath: string | null;
   private readonly fetchFn: FetchLike | null;
   private readonly now: () => number;
 
+  private readonly bundledSnapshot: TleSnapshot;
   private snapshot: TleSnapshot;
   private lastUpstreamAttemptMs: number | null = null;
+  private refreshInFlight: Promise<TleSnapshot> | null = null;
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: CelesTrakCollectorOptions = {}) {
@@ -75,42 +77,11 @@ export class CelesTrakCollector implements TelemetryCollector<TleSnapshot> {
       this.cacheMetaPath = null;
     }
 
-    this.snapshot = this.loadInitialSnapshot(options.fallbackTlePath);
+    this.bundledSnapshot = this.loadBundledSnapshot(options.fallbackTlePath);
+    this.snapshot = this.loadInitialSnapshot(this.bundledSnapshot);
   }
 
-  private loadInitialSnapshot(customFallbackPath?: string): TleSnapshot {
-    // 1. Try persisted disk cache first
-    if (this.cacheFilePath && existsSync(this.cacheFilePath)) {
-      try {
-        const cachedText = readFileSync(this.cacheFilePath, 'utf8');
-        const satCount = countTleSatellites(cachedText);
-        if (satCount > 0) {
-          let updatedAt = new Date(this.now()).toISOString();
-          if (this.cacheMetaPath && existsSync(this.cacheMetaPath)) {
-            try {
-              const meta = JSON.parse(readFileSync(this.cacheMetaPath, 'utf8')) as {
-                updatedAt?: string;
-              };
-              if (typeof meta.updatedAt === 'string' && meta.updatedAt.length > 0) {
-                updatedAt = meta.updatedAt;
-              }
-            } catch {
-              // Ignore corrupt metadata sidecar
-            }
-          }
-          return {
-            tleText: cachedText,
-            satelliteCount: satCount,
-            source: 'cache',
-            updatedAt,
-          };
-        }
-      } catch {
-        // Fall through to bundled TLE
-      }
-    }
-
-    // 2. Try bundled static TLE file (2,500 active satellites)
+  private loadBundledSnapshot(customFallbackPath?: string): TleSnapshot {
     const fallbackPath = customFallbackPath ?? resolveDefaultBundledTlePath();
     if (existsSync(fallbackPath)) {
       try {
@@ -129,13 +100,53 @@ export class CelesTrakCollector implements TelemetryCollector<TleSnapshot> {
       }
     }
 
-    // 3. Guaranteed inline fallback TLE
     return {
       tleText: INLINE_FALLBACK_TLE_TEXT,
       satelliteCount: countTleSatellites(INLINE_FALLBACK_TLE_TEXT),
       source: 'fallback',
       updatedAt: new Date(this.now()).toISOString(),
     };
+  }
+
+  private loadInitialSnapshot(bundledFallback: TleSnapshot): TleSnapshot {
+    // 1. Try persisted disk cache first
+    if (this.cacheFilePath && existsSync(this.cacheFilePath)) {
+      try {
+        const cachedText = readFileSync(this.cacheFilePath, 'utf8');
+        const satCount = countTleSatellites(cachedText);
+        if (satCount > 0) {
+          const nowMs = this.now();
+          let updatedAt = new Date(nowMs).toISOString();
+          if (this.cacheMetaPath && existsSync(this.cacheMetaPath)) {
+            try {
+              const meta = JSON.parse(readFileSync(this.cacheMetaPath, 'utf8')) as {
+                updatedAt?: string;
+              };
+              if (typeof meta.updatedAt === 'string' && meta.updatedAt.length > 0) {
+                updatedAt = meta.updatedAt;
+                const parsedMs = Date.parse(meta.updatedAt);
+                // Honor CelesTrak's 2h update window across server restarts so we don't trigger HTTP 403
+                if (Number.isFinite(parsedMs) && parsedMs <= nowMs && nowMs - parsedMs < this.minIntervalMs) {
+                  this.lastUpstreamAttemptMs = parsedMs;
+                }
+              }
+            } catch {
+              // Ignore corrupt metadata sidecar
+            }
+          }
+          return {
+            tleText: cachedText,
+            satelliteCount: satCount,
+            source: 'cache',
+            updatedAt,
+          };
+        }
+      } catch {
+        // Fall through to bundled TLE
+      }
+    }
+
+    return bundledFallback;
   }
 
   private persistDiskCache(tleText: string, updatedAt: string): void {
@@ -163,9 +174,26 @@ export class CelesTrakCollector implements TelemetryCollector<TleSnapshot> {
     return this.snapshot;
   }
 
+  public getBundledSnapshot(): TleSnapshot {
+    return this.bundledSnapshot;
+  }
+
+  public setUpstreamEnabled(enabled: boolean): void {
+    this.enableUpstream = enabled;
+    if (!enabled) {
+      this.stop();
+    }
+  }
+
   public async refresh(force = false): Promise<TleSnapshot> {
     if (!this.enableUpstream || !this.fetchFn) {
       return this.snapshot;
+    }
+
+    // Deduplicate concurrent calls (e.g. startup pull + incoming GET /api/satellites/tle)
+    // so callers await the live TLE result instead of receiving stale bundled fallback.
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
     }
 
     const nowMs = this.now();
@@ -180,36 +208,48 @@ export class CelesTrakCollector implements TelemetryCollector<TleSnapshot> {
 
     this.lastUpstreamAttemptMs = nowMs;
 
-    try {
-      const response = await this.fetchFn(this.url);
-      if (!response.ok) {
-        throw new Error(`CelesTrak HTTP ${response.status}`);
-      }
-      const text = await response.text();
-      const satCount = countTleSatellites(text);
-      if (satCount <= 0) {
-        throw new Error('CelesTrak returned zero valid TLE records');
+    const fetchFn = this.fetchFn;
+    const task = (async (): Promise<TleSnapshot> => {
+      try {
+        const response = await fetchFn(this.url);
+        if (!response.ok) {
+          throw new Error(`CelesTrak HTTP ${response.status}`);
+        }
+        const text = await response.text();
+        const satCount = countTleSatellites(text);
+        if (satCount <= 0) {
+          throw new Error('CelesTrak returned zero valid TLE records');
+        }
+
+        const updatedAt = new Date(nowMs).toISOString();
+        this.snapshot = {
+          tleText: text,
+          satelliteCount: satCount,
+          source: 'live',
+          updatedAt,
+        };
+        this.persistDiskCache(text, updatedAt);
+      } catch {
+        // Keep existing snapshot; downgrade 'live' source to 'cache' if we had previously fetched live data
+        if (this.snapshot.source === 'live') {
+          this.snapshot = {
+            ...this.snapshot,
+            source: 'cache',
+          };
+        }
       }
 
-      const updatedAt = new Date(nowMs).toISOString();
-      this.snapshot = {
-        tleText: text,
-        satelliteCount: satCount,
-        source: 'live',
-        updatedAt,
-      };
-      this.persistDiskCache(text, updatedAt);
-    } catch {
-      // Keep existing snapshot; downgrade 'live' source to 'cache' if we had previously fetched live data
-      if (this.snapshot.source === 'live') {
-        this.snapshot = {
-          ...this.snapshot,
-          source: 'cache',
-        };
+      return this.snapshot;
+    })();
+
+    this.refreshInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.refreshInFlight === task) {
+        this.refreshInFlight = null;
       }
     }
-
-    return this.snapshot;
   }
 
   public start(intervalMs: number = this.minIntervalMs): void {

@@ -46,6 +46,7 @@ export interface EarthUniforms {
   uDayMap: THREE.IUniform<THREE.Texture>;
   uNightMap: THREE.IUniform<THREE.Texture>;
   uSunDirection: THREE.IUniform<THREE.Vector3>;
+  uDayNightEnabled: THREE.IUniform<number>;
 }
 
 export interface AtmosphereUniforms {
@@ -60,6 +61,7 @@ export interface CloudsUniforms {
   uCloudMap: THREE.IUniform<THREE.Texture>;
   uSunDirection: THREE.IUniform<THREE.Vector3>;
   uOpacity: THREE.IUniform<number>;
+  uDayNightEnabled: THREE.IUniform<number>;
 }
 
 const DEFAULT_FRESNEL_POWER = 3.5;
@@ -118,11 +120,12 @@ export class Earth {
       uDayMap: { value: procedural.day },
       uNightMap: { value: procedural.night },
       uSunDirection: { value: this.sunDirection.clone() },
+      uDayNightEnabled: { value: 1.0 },
     };
     const globeGeometry = new THREE.SphereGeometry(
       EARTH_RADIUS_SCENE,
-      96,
-      64,
+      192,
+      128,
       -Math.PI,
       Math.PI * 2,
     );
@@ -140,6 +143,7 @@ export class Earth {
       uCloudMap: { value: procedural.clouds },
       uSunDirection: { value: this.sunDirection.clone() },
       uOpacity: { value: DEFAULT_CLOUD_OPACITY },
+      uDayNightEnabled: { value: 1.0 },
     };
     const cloudsGeometry = new THREE.SphereGeometry(
       EARTH_RADIUS_CLOUDS,
@@ -224,6 +228,10 @@ export class Earth {
             }
             loaded.wrapS = THREE.RepeatWrapping;
             loaded.wrapT = THREE.ClampToEdgeWrapping;
+            loaded.anisotropy = 16;
+            loaded.minFilter = THREE.LinearMipmapLinearFilter;
+            loaded.magFilter = THREE.LinearFilter;
+            loaded.generateMipmaps = true;
             if (isColor) {
               loaded.colorSpace = THREE.SRGBColorSpace;
             }
@@ -260,7 +268,13 @@ export class Earth {
     return this.sunDirection;
   }
 
-  public update(simTimeMs: number, deltaSimMs: number, cloudsVisible = true): void {
+  public update(
+    simTimeMs: number,
+    deltaSimMs: number,
+    cloudsVisible = true,
+    dayNightEnabled = true,
+    cameraDistance?: number,
+  ): void {
     if (this.disposed) return;
 
     subsolarDirectionToVector3(simTimeMs, this.sunDirection);
@@ -268,8 +282,22 @@ export class Earth {
     this.atmosphereUniforms.uSunDirection.value.copy(this.sunDirection);
     this.cloudsUniforms.uSunDirection.value.copy(this.sunDirection);
 
-    this.cloudsMesh.visible = cloudsVisible;
-    if (cloudsVisible && deltaSimMs !== 0) {
+    const dnVal = dayNightEnabled ? 1.0 : 0.0;
+    this.globeUniforms.uDayNightEnabled.value = dnVal;
+    this.cloudsUniforms.uDayNightEnabled.value = dnVal;
+
+    // Fade cloud veil completely out when zoomed close to surface so HD satellite/street tiles stay razor-sharp
+    if (cameraDistance !== undefined && Number.isFinite(cameraDistance)) {
+      const alt = Math.max(0, cameraDistance - EARTH_RADIUS_SCENE);
+      const cloudFade = Math.max(0.0, Math.min(1.0, (alt - 3.5) / 12.5));
+      this.cloudsUniforms.uOpacity.value = DEFAULT_CLOUD_OPACITY * cloudFade;
+      this.cloudsMesh.visible = cloudsVisible && cloudFade > 0.01;
+    } else {
+      this.cloudsUniforms.uOpacity.value = DEFAULT_CLOUD_OPACITY;
+      this.cloudsMesh.visible = cloudsVisible;
+    }
+
+    if (this.cloudsMesh.visible && deltaSimMs !== 0) {
       this.cloudsMesh.rotation.y =
         (this.cloudsMesh.rotation.y + deltaSimMs * CLOUD_ROTATION_RAD_PER_MS) % (Math.PI * 2);
     }

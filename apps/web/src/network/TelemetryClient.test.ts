@@ -156,4 +156,39 @@ describe('TelemetryClient binary WebSocket & REST fallback', () => {
 
     client.dispose();
   });
+
+  it('defers WebSocket close until handshake finishes when disposed while CONNECTING (StrictMode safe)', () => {
+    const closeSpy = vi.fn();
+    const ws: BrowserWebSocketLike = {
+      binaryType: '',
+      readyState: 0, // WebSocket.CONNECTING
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      close: closeSpy,
+    };
+
+    const connStates: string[] = [];
+    const client = new TelemetryClient({
+      wsUrl: 'ws://127.0.0.1:3001/ws/telemetry',
+      webSocketFactory: () => ws,
+      onConnectionChange: (s) => connStates.push(s),
+    });
+
+    client.connect();
+    expect(connStates).toEqual(['connecting']);
+
+    // Dispose during CONNECTING: must NOT abort handshake immediately
+    client.dispose();
+    expect(client.isDisposed()).toBe(true);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Once handshake completes, socket sends clean Close(1000) without triggering 'connected'
+    ws.readyState = 1;
+    ws.onopen?.({});
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith(1000, 'client disposed');
+    expect(connStates).toEqual(['connecting']);
+  });
 });

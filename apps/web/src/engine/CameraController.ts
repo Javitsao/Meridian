@@ -1,4 +1,4 @@
-import { EARTH_RADIUS_SCENE, type LockedTarget } from '@meridian/shared';
+import { EARTH_RADIUS_SCENE, MIN_CAMERA_DISTANCE, type LockedTarget } from '@meridian/shared';
 import * as THREE from 'three';
 
 export type { LockedTarget };
@@ -10,6 +10,9 @@ export interface ControlsLike {
   dampingFactor: number;
   minDistance: number;
   maxDistance: number;
+  rotateSpeed?: number;
+  zoomSpeed?: number;
+  enablePan?: boolean;
   update(): void;
   dispose(): void;
 }
@@ -32,8 +35,43 @@ const DEFAULT_LOOK_SMOOTHING = 8.5;
 const DEFAULT_UP_SMOOTHING = 6.0;
 const DEFAULT_MIN_CLEARANCE = 5.0;
 const SWOOP_SLERP_ANGLE_RAD = 0.25;
+export const MIN_SURFACE_ROTATE_SPEED = 0.0002;
+export const MAX_SURFACE_ROTATE_SPEED = 0.75;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const FALLBACK_AXIS = new THREE.Vector3(1, 0, 0);
+
+/**
+ * Compute the OrbitControls `rotateSpeed` so dragging the pointer translates the
+ * Earth surface directly beneath the camera 1:1 with cursor movement at any zoom level:
+ *   rotateSpeed(d) = ((d - R) * fovRad) / (2 * PI * R)
+ */
+export function computeSurfaceTrackedRotateSpeed(
+  cameraDistance: number,
+  fovDeg: number,
+  earthRadius = EARTH_RADIUS_SCENE,
+): number {
+  if (!Number.isFinite(cameraDistance) || !Number.isFinite(fovDeg) || earthRadius <= 0) {
+    return 0.25;
+  }
+  const altitude = Math.max(0.2, cameraDistance - earthRadius);
+  const fovRad = THREE.MathUtils.degToRad(Math.max(10, Math.min(120, fovDeg)));
+  const exact = (altitude * fovRad) / (Math.PI * 2 * earthRadius);
+  return Math.max(MIN_SURFACE_ROTATE_SPEED, Math.min(MAX_SURFACE_ROTATE_SPEED, exact));
+}
+
+/**
+ * Smoothly moderate OrbitControls zoom speed near the Earth surface so ultra-close
+ * zooming down to ~14 km altitude feels silky and controllable.
+ */
+export function computeSurfaceTrackedZoomSpeed(
+  cameraDistance: number,
+  earthRadius = EARTH_RADIUS_SCENE,
+): number {
+  if (!Number.isFinite(cameraDistance) || earthRadius <= 0) return 0.75;
+  const altitude = Math.max(0.12, cameraDistance - earthRadius);
+  if (altitude >= 40) return 0.85;
+  return Math.max(0.22, 0.22 + (altitude / 40) * 0.63);
+}
 
 const DEFAULT_OFFSETS: Record<LockedTarget['kind'], CameraFollowOffsets> = {
   satellite: { back: 20, up: 11 },
@@ -101,6 +139,21 @@ export class CameraController {
       flights: options.offsets?.flights ?? DEFAULT_OFFSETS.flights,
       ships: options.offsets?.ships ?? DEFAULT_OFFSETS.ships,
     };
+    this.syncSurfaceTrackedRotateSpeed();
+  }
+
+  private syncSurfaceTrackedRotateSpeed(): void {
+    const distance = this.camera.position.length();
+    if (Number.isFinite(distance) && distance > 0) {
+      this.controls.rotateSpeed = computeSurfaceTrackedRotateSpeed(distance, this.camera.fov);
+      this.controls.zoomSpeed = computeSurfaceTrackedZoomSpeed(distance);
+      // Dynamically tighten near plane when diving close to surface (stays >= 0.1 per SPEC)
+      const desiredNear = Math.max(0.1, Math.min(0.5, (distance - EARTH_RADIUS_SCENE) * 0.2));
+      if (Math.abs(this.camera.near - desiredNear) > 0.02) {
+        this.camera.near = desiredNear;
+        this.camera.updateProjectionMatrix();
+      }
+    }
   }
 
   public isLocked(): boolean {
@@ -171,7 +224,7 @@ export class CameraController {
 
     // Ensure unlocked camera distance respects OrbitControls min/max bounds
     const currentLen = this.camera.position.length();
-    const minD = this.controls.minDistance > 0 ? this.controls.minDistance : EARTH_RADIUS_SCENE * 1.15;
+    const minD = this.controls.minDistance > 0 ? this.controls.minDistance : MIN_CAMERA_DISTANCE;
     const maxD = this.controls.maxDistance > minD ? this.controls.maxDistance : EARTH_RADIUS_SCENE * 8;
     if (!Number.isFinite(currentLen) || currentLen < 1) {
       this.camera.position.set(125, 105, 252).setLength(EARTH_RADIUS_SCENE * 3);
@@ -185,6 +238,7 @@ export class CameraController {
       this.controls.target.set(0, 0, 0);
     }
     this.controls.enabled = true;
+    this.syncSurfaceTrackedRotateSpeed();
     this.camera.lookAt(0, 0, 0);
     this.camera.updateMatrixWorld();
 
@@ -196,13 +250,18 @@ export class CameraController {
   /**
    * One-shot orientation toward a target's hemisphere while staying in free OrbitControls mode.
    */
-  public focusOnPosition(worldPos: THREE.Vector3): void {
+  public focusOnPosition(worldPos: THREE.Vector3, targetDistance?: number): void {
     if (this.disposed || !isFiniteVector3(worldPos) || worldPos.lengthSq() < 1) return;
 
-    const currentDist = Math.max(
-      EARTH_RADIUS_SCENE * 1.8,
+    const minD = this.controls.minDistance > 0 ? this.controls.minDistance : MIN_CAMERA_DISTANCE;
+    const fallbackDist = Math.max(
+      minD,
       Math.min(EARTH_RADIUS_SCENE * 4.5, this.camera.position.length() || EARTH_RADIUS_SCENE * 3),
     );
+    const currentDist =
+      targetDistance !== undefined && Number.isFinite(targetDistance)
+        ? Math.max(minD, Math.min(EARTH_RADIUS_SCENE * 4.5, targetDistance))
+        : fallbackDist;
     this.camera.position.copy(worldPos).normalize().multiplyScalar(currentDist);
     if (Math.hypot(this.camera.position.x, this.camera.position.z) < 1e-3) {
       this.camera.position.z += 0.05;
@@ -211,6 +270,49 @@ export class CameraController {
     if (this.controls.target) {
       this.controls.target.set(0, 0, 0);
     }
+    this.syncSurfaceTrackedRotateSpeed();
+    this.camera.lookAt(0, 0, 0);
+    this.camera.updateMatrixWorld();
+    this.controls.update();
+  }
+
+  /**
+   * Keyboard-accessible spherical orbit rotation around Earth (ignored while locked).
+   */
+  public nudgeOrbit(deltaAzimuthRad: number, deltaPolarRad: number): void {
+    if (this.disposed || this.lockedTarget !== null) return;
+    const spherical = new THREE.Spherical().setFromVector3(this.camera.position);
+    spherical.theta += deltaAzimuthRad;
+    spherical.phi = Math.max(0.08, Math.min(Math.PI - 0.08, spherical.phi + deltaPolarRad));
+    this.camera.position.setFromSpherical(spherical);
+    this.camera.up.copy(WORLD_UP);
+    if (this.controls.target) {
+      this.controls.target.set(0, 0, 0);
+    }
+    this.syncSurfaceTrackedRotateSpeed();
+    this.camera.lookAt(0, 0, 0);
+    this.camera.updateMatrixWorld();
+    this.controls.update();
+  }
+
+  /**
+   * Keyboard-accessible altitude-proportional camera zoom within OrbitControls min/max bounds.
+   * Scales altitude above Earth surface `(d - R)` so +/- zooms smoothly through every tile level
+   * instead of slamming into `minDistance` from regional altitude.
+   */
+  public nudgeZoom(scaleFactor: number): void {
+    if (this.disposed || this.lockedTarget !== null || !Number.isFinite(scaleFactor) || scaleFactor <= 0) {
+      return;
+    }
+    const minD = this.controls.minDistance > 0 ? this.controls.minDistance : MIN_CAMERA_DISTANCE;
+    const maxD = this.controls.maxDistance > minD ? this.controls.maxDistance : EARTH_RADIUS_SCENE * 8;
+    const currentDist = this.camera.position.length();
+    if (currentDist > 1e-6) {
+      const currentAlt = Math.max(0.05, currentDist - EARTH_RADIUS_SCENE);
+      const nextDist = Math.max(minD, Math.min(maxD, EARTH_RADIUS_SCENE + currentAlt * scaleFactor));
+      this.camera.position.setLength(nextDist);
+    }
+    this.syncSurfaceTrackedRotateSpeed();
     this.camera.lookAt(0, 0, 0);
     this.camera.updateMatrixWorld();
     this.controls.update();
@@ -253,6 +355,7 @@ export class CameraController {
     if (this.disposed) return;
 
     if (!this.lockedTarget) {
+      this.syncSurfaceTrackedRotateSpeed();
       this.controls.update();
       return;
     }

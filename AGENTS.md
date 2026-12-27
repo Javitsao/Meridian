@@ -39,5 +39,6 @@
 - **Lint**: `pnpm lint`
 - **Tests**: `pnpm test`
 - **Production build**: `pnpm build`
-- **Dev server (backend)**: `pnpm dev:server` (default `http://127.0.0.1:3001`)
-- **Dev server (frontend)**: `pnpm dev:web` (default `http://127.0.0.1:5173`, proxies `/api` & `/ws`)
+- **Dev stack (backend + frontend)**: `pnpm dev` (starts `@meridian/server` on `127.0.0.1:3001`, waits for `/api/health`, then launches `@meridian/web` on `localhost:5173`)
+- **Dev server (backend only)**: `pnpm dev:server` (default `http://127.0.0.1:3001`)
+- **Dev server (frontend only)**: `pnpm dev:web` (default `http://127.0.0.1:5173`, proxies `/api` & `/ws`)

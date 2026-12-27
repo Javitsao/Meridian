@@ -1,7 +1,13 @@
-import { EARTH_RADIUS_SCENE, latLonRadiusToCartesian } from '@meridian/shared';
+import { EARTH_RADIUS_SCENE, MIN_CAMERA_DISTANCE, latLonRadiusToCartesian } from '@meridian/shared';
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
-import { CameraController, type ControlsLike } from './CameraController';
+import {
+  CameraController,
+  MAX_SURFACE_ROTATE_SPEED,
+  MIN_SURFACE_ROTATE_SPEED,
+  computeSurfaceTrackedRotateSpeed,
+  type ControlsLike,
+} from './CameraController';
 
 function createMockControls(): ControlsLike {
   return {
@@ -164,6 +170,40 @@ describe('CameraController — Lock-On Tracking & Polar-Safe Free Orbit Restore 
     assertCameraFinite(camera);
     expect(camera.quaternion.length()).toBeCloseTo(1, 5);
     expect(camera.up.length()).toBeCloseTo(1, 5);
+
+    controller.dispose();
+  });
+
+  it('dynamically scales OrbitControls rotateSpeed with camera altitude so globe dragging tracks the cursor 1:1', () => {
+    const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 5000);
+    camera.position.set(0, 0, 300);
+    const controls = createMockControls();
+    const controller = new CameraController(camera, controls);
+
+    // Default orbital distance d = 300 (altitude 200 = 2R), fov = 45 deg => exact 1:1 speed = 0.25
+    expect(computeSurfaceTrackedRotateSpeed(300, 45)).toBeCloseTo(0.25, 5);
+    expect(controls.rotateSpeed).toBeCloseTo(0.25, 5);
+
+    // Zoomed in close (d = 120, altitude 20 = 0.2R) => 10x slower angular rotation so surface tracks mouse 1:1
+    camera.position.set(0, 0, 120);
+    controller.update(16.67);
+    expect(controls.rotateSpeed).toBeCloseTo(0.025, 5);
+    expect(controls.rotateSpeed!).toBeLessThan(0.05);
+
+    // Extreme min/max distance clamping stays within safe bounds
+    expect(computeSurfaceTrackedRotateSpeed(101, 45)).toBeGreaterThanOrEqual(
+      MIN_SURFACE_ROTATE_SPEED,
+    );
+    expect(computeSurfaceTrackedRotateSpeed(2000, 45)).toBeLessThanOrEqual(
+      MAX_SURFACE_ROTATE_SPEED,
+    );
+
+    // Altitude-proportional keyboard nudgeZoom steps smoothly through close-up zoom without slamming into minDistance
+    controls.minDistance = MIN_CAMERA_DISTANCE;
+    camera.position.set(0, 0, 110);
+    controller.nudgeZoom(0.76);
+    expect(camera.position.length()).toBeCloseTo(107.6, 4);
+    expect(camera.position.length()).toBeGreaterThan(105);
 
     controller.dispose();
   });

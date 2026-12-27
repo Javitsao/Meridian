@@ -1,9 +1,12 @@
 import {
   EARTH_RADIUS_CABLES,
   EARTH_RADIUS_EARTHQUAKES,
+  EARTH_RADIUS_SCENE,
+  haversineKm,
   latLonRadiusToCartesian,
   radToDeg,
   type EarthquakeEvent,
+  type SubmarineCableSummary,
 } from '@meridian/shared';
 import * as THREE from 'three';
 import {
@@ -16,6 +19,22 @@ const DEFAULT_CABLE_COLOR = '#22d3ee';
 const DEFAULT_MAX_SEGMENT_DEG = 3.0;
 const DEFAULT_RIPPLE_CYCLE_MS = 3_000;
 const DEFAULT_EARTHQUAKE_CAPACITY = 512;
+
+export interface PickedEarthquake {
+  event: EarthquakeEvent;
+  distancePx: number;
+}
+
+export interface PickedCable {
+  cable: SubmarineCableSummary;
+  distancePx: number;
+}
+
+interface IndexedCableRecord {
+  summary: SubmarineCableSummary;
+  /** Pair-wise segment endpoints in scene 3D space (6 floats per segment). */
+  segmentPositions: Float32Array;
+}
 
 const WORLD_UP_Y = new THREE.Vector3(0, 1, 0);
 const POLE_FALLBACK_AXIS = new THREE.Vector3(1, 0, 0);
@@ -270,10 +289,102 @@ interface InternalRippleRecord {
   color: THREE.Color;
 }
 
+function pointToSegmentDistSq2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    return (px - ax) ** 2 + (py - ay) ** 2;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+function buildCableIndex(
+  geojson: SubmarineCableFeatureCollection,
+  radius = EARTH_RADIUS_CABLES,
+): IndexedCableRecord[] {
+  const features = Array.isArray(geojson?.features) ? geojson.features : [];
+  const records: IndexedCableRecord[] = [];
+
+  for (let fi = 0; fi < features.length; fi++) {
+    const feature = features[fi];
+    const geom = feature?.geometry;
+    if (!geom) continue;
+
+    const rawId =
+      typeof feature.properties?.id === 'string' && feature.properties.id.trim().length > 0
+        ? feature.properties.id.trim()
+        : `cable-${fi + 1}`;
+    const rawName =
+      typeof feature.properties?.name === 'string' && feature.properties.name.trim().length > 0
+        ? feature.properties.name.trim()
+        : rawId;
+    const rawColor =
+      typeof feature.properties?.color === 'string' && feature.properties.color.trim().length > 0
+        ? feature.properties.color.trim()
+        : DEFAULT_CABLE_COLOR;
+
+    const lines: CablePosition[][] =
+      geom.type === 'LineString' && Array.isArray(geom.coordinates)
+        ? [geom.coordinates]
+        : geom.type === 'MultiLineString' && Array.isArray(geom.coordinates)
+          ? (geom.coordinates as unknown[]).filter((p): p is CablePosition[] => Array.isArray(p))
+          : [];
+
+    const segPos: number[] = [];
+    let totalKm = 0;
+    let totalSegs = 0;
+    const midCandidates: Array<{ lat: number; lon: number }> = [];
+
+    for (const line of lines) {
+      for (let i = 0; i < line.length - 1; i++) {
+        const a = line[i];
+        const b = line[i + 1];
+        if (!isValidCoordinate(a) || !isValidCoordinate(b)) continue;
+        const pA = latLonRadiusToCartesian(a[1], a[0], radius);
+        const pB = latLonRadiusToCartesian(b[1], b[0], radius);
+        segPos.push(pA.x, pA.y, pA.z, pB.x, pB.y, pB.z);
+        totalKm += haversineKm(a[1], a[0], b[1], b[0]);
+        totalSegs += 1;
+        midCandidates.push({ lat: (a[1] + b[1]) * 0.5, lon: (a[0] + b[0]) * 0.5 });
+      }
+    }
+
+    if (totalSegs === 0) continue;
+    const mid = midCandidates[Math.floor(midCandidates.length / 2)] ?? { lat: 0, lon: 0 };
+
+    records.push({
+      summary: {
+        id: rawId,
+        name: rawName,
+        color: rawColor,
+        segmentCount: totalSegs,
+        estimatedLengthKm: Math.round(totalKm),
+        midpointLat: mid.lat,
+        midpointLon: mid.lon,
+      },
+      segmentPositions: new Float32Array(segPos),
+    });
+  }
+
+  return records;
+}
+
 /**
  * Pure Three.js StaticLayers managing:
  *   1. Submarine fiber-optic cables in a single THREE.LineSegments draw call (r = 100.08)
  *   2. USGS earthquake 3D expanding/fading ripple rings in a single InstancedMesh draw call (r = 100.15)
+ *   3. Click-only picking & crisp highlight overlays for selected cables and earthquakes
  */
 export class StaticLayers {
   public readonly group: THREE.Group;
@@ -281,6 +392,10 @@ export class StaticLayers {
   public readonly cablesLine: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
   /** Single InstancedMesh draw call for all USGS earthquake ripple rings. */
   public earthquakeMesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+
+  private readonly selectionGroup: THREE.Group;
+  private readonly selectedCableLine: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+  private readonly selectedQuakeReticle: THREE.LineLoop<THREE.BufferGeometry, THREE.LineBasicMaterial>;
 
   private readonly rippleCycleMs: number;
   private readonly quadGeometry: THREE.PlaneGeometry;
@@ -294,6 +409,10 @@ export class StaticLayers {
 
   private cableCount = 0;
   private cableSegmentCount = 0;
+  private cableIndex: IndexedCableRecord[] = [];
+  private cableById = new Map<string, IndexedCableRecord>();
+  private selectedCableId: string | null = null;
+  private selectedEarthquakeId: string | null = null;
   private ripples: InternalRippleRecord[] = [];
   private disposed = false;
 
@@ -303,6 +422,7 @@ export class StaticLayers {
   private readonly tmpBasis = new THREE.Matrix4();
   private readonly tmpScale = new THREE.Vector3();
   private readonly tmpMatrix = new THREE.Matrix4();
+  private readonly viewProjectionMatrix = new THREE.Matrix4();
 
   constructor(options: StaticLayersOptions = {}) {
     this.rippleCycleMs = Math.max(500, options.rippleCycleMs ?? DEFAULT_RIPPLE_CYCLE_MS);
@@ -315,11 +435,11 @@ export class StaticLayers {
     this.group.name = 'meridian-static-layers-group';
 
     // 1. Submarine cables (single LineSegments)
-    const initialCables = buildSubmarineCableGeometry(
-      options.cablesGeoJson ?? FALLBACK_SUBMARINE_CABLES_GEOJSON,
-    );
+    const initialGeoJson = options.cablesGeoJson ?? FALLBACK_SUBMARINE_CABLES_GEOJSON;
+    const initialCables = buildSubmarineCableGeometry(initialGeoJson);
     this.cableCount = initialCables.cableCount;
     this.cableSegmentCount = initialCables.segmentCount;
+    this.rebuildCableIndex(initialGeoJson);
 
     const cableMaterial = new THREE.LineBasicMaterial({
       vertexColors: true,
@@ -332,6 +452,47 @@ export class StaticLayers {
     this.cablesLine.name = 'meridian-submarine-cables';
     this.cablesLine.frustumCulled = false;
     this.group.add(this.cablesLine);
+
+    // 1b. Selection highlight sub-group (kept nested so direct group children keep <= 1 LineSegments & InstancedMesh)
+    this.selectionGroup = new THREE.Group();
+    this.selectionGroup.name = 'meridian-static-selection-highlights';
+
+    const selCableGeom = new THREE.BufferGeometry();
+    selCableGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const selCableMat = new THREE.LineBasicMaterial({
+      color: '#f8fafc',
+      transparent: true,
+      opacity: 0.98,
+      depthWrite: false,
+    });
+    this.selectedCableLine = new THREE.LineSegments(selCableGeom, selCableMat);
+    this.selectedCableLine.name = 'meridian-selected-cable-highlight';
+    this.selectedCableLine.frustumCulled = false;
+    this.selectedCableLine.visible = false;
+    this.selectionGroup.add(this.selectedCableLine);
+
+    const reticleSegments = 48;
+    const reticleVerts = new Float32Array(reticleSegments * 3);
+    for (let i = 0; i < reticleSegments; i++) {
+      const a = (i / reticleSegments) * Math.PI * 2;
+      reticleVerts[i * 3] = Math.cos(a);
+      reticleVerts[i * 3 + 1] = 0;
+      reticleVerts[i * 3 + 2] = Math.sin(a);
+    }
+    const reticleGeom = new THREE.BufferGeometry();
+    reticleGeom.setAttribute('position', new THREE.BufferAttribute(reticleVerts, 3));
+    const reticleMat = new THREE.LineBasicMaterial({
+      color: '#fef08a',
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    });
+    this.selectedQuakeReticle = new THREE.LineLoop(reticleGeom, reticleMat);
+    this.selectedQuakeReticle.name = 'meridian-selected-earthquake-reticle';
+    this.selectedQuakeReticle.frustumCulled = false;
+    this.selectedQuakeReticle.visible = false;
+    this.selectionGroup.add(this.selectedQuakeReticle);
+    this.group.add(this.selectionGroup);
 
     // 2. Earthquake ripples (single InstancedMesh using tangent-aligned XZ quad + GLSL shockwave shader)
     this.quadGeometry = new THREE.PlaneGeometry(2, 2);
@@ -401,6 +562,17 @@ export class StaticLayers {
     this.group.add(this.earthquakeMesh);
   }
 
+  private rebuildCableIndex(geojson: SubmarineCableFeatureCollection): void {
+    this.cableIndex = buildCableIndex(geojson, EARTH_RADIUS_CABLES);
+    this.cableById.clear();
+    for (const rec of this.cableIndex) {
+      this.cableById.set(rec.summary.id, rec);
+    }
+    if (this.selectedCableId) {
+      this.setSelectedCableId(this.selectedCableId);
+    }
+  }
+
   public setCables(geojson: SubmarineCableFeatureCollection): void {
     if (this.disposed) return;
 
@@ -411,6 +583,193 @@ export class StaticLayers {
 
     this.cableCount = built.cableCount;
     this.cableSegmentCount = built.segmentCount;
+    this.rebuildCableIndex(geojson);
+  }
+
+  public getCableSummaries(): readonly SubmarineCableSummary[] {
+    return this.cableIndex.map((r) => r.summary);
+  }
+
+  public getCableSummaryById(cableId: string): SubmarineCableSummary | undefined {
+    return this.cableById.get(cableId)?.summary;
+  }
+
+  public setSelectedCableId(cableId: string | null): void {
+    if (this.disposed) return;
+    this.selectedCableId = cableId;
+    if (!cableId) {
+      this.selectedCableLine.visible = false;
+      return;
+    }
+    const rec = this.cableById.get(cableId);
+    if (!rec) {
+      this.selectedCableLine.visible = false;
+      return;
+    }
+    // Elevate highlighted cable slightly above normal cables for crystal-clear contrast
+    const boost = (EARTH_RADIUS_CABLES + 0.03) / EARTH_RADIUS_CABLES;
+    const boosted = new Float32Array(rec.segmentPositions.length);
+    for (let i = 0; i < rec.segmentPositions.length; i++) {
+      boosted[i] = rec.segmentPositions[i]! * boost;
+    }
+    this.selectedCableLine.geometry.setAttribute('position', new THREE.BufferAttribute(boosted, 3));
+    this.selectedCableLine.geometry.computeBoundingSphere();
+    this.selectedCableLine.visible = this.cablesLine.visible;
+  }
+
+  public setSelectedEarthquakeId(earthquakeId: string | null): void {
+    if (this.disposed) return;
+    this.selectedEarthquakeId = earthquakeId;
+    if (!earthquakeId) {
+      this.selectedQuakeReticle.visible = false;
+      return;
+    }
+    const match = this.ripples.find((r) => r.event.id === earthquakeId);
+    if (!match) {
+      this.selectedQuakeReticle.visible = false;
+      return;
+    }
+    const reticleRadius = match.maxScale * 1.15;
+    this.selectedQuakeReticle.position
+      .copy(match.position)
+      .multiplyScalar((EARTH_RADIUS_EARTHQUAKES + 0.04) / EARTH_RADIUS_EARTHQUAKES);
+    this.selectedQuakeReticle.quaternion.copy(match.quaternion);
+    this.selectedQuakeReticle.scale.set(reticleRadius, 1, reticleRadius);
+    this.selectedQuakeReticle.visible = this.earthquakeMesh.visible;
+  }
+
+  /**
+   * Click-only screen-space earthquake picker with Earth-sphere occlusion culling.
+   */
+  public pickEarthquakeAtScreenPoint(
+    screenX: number,
+    screenY: number,
+    viewportWidth: number,
+    viewportHeight: number,
+    camera: THREE.Camera,
+  ): PickedEarthquake | null {
+    if (this.disposed || !this.earthquakeMesh.visible || this.ripples.length === 0) return null;
+    if (viewportWidth <= 0 || viewportHeight <= 0) return null;
+
+    camera.updateMatrixWorld();
+    this.viewProjectionMatrix.multiplyMatrices(
+      camera.projectionMatrix,
+      camera.matrixWorldInverse,
+    );
+    const m = this.viewProjectionMatrix.elements;
+    const camX = camera.position.x;
+    const camY = camera.position.y;
+    const camZ = camera.position.z;
+    const earthOccludeSq = (EARTH_RADIUS_SCENE * 0.995) ** 2;
+
+    let best: PickedEarthquake | null = null;
+    for (const r of this.ripples) {
+      const px = r.position.x;
+      const py = r.position.y;
+      const pz = r.position.z;
+      const dx = px - camX;
+      const dy = py - camY;
+      const dz = pz - camZ;
+      const segLenSq = dx * dx + dy * dy + dz * dz;
+      if (segLenSq > 1e-6) {
+        const t = Math.max(0, Math.min(1, -(camX * dx + camY * dy + camZ * dz) / segLenSq));
+        const cx = camX + t * dx;
+        const cy = camY + t * dy;
+        const cz = camZ + t * dz;
+        if (cx * cx + cy * cy + cz * cz < earthOccludeSq) continue;
+      }
+
+      const clipX = m[0]! * px + m[4]! * py + m[8]! * pz + m[12]!;
+      const clipY = m[1]! * px + m[5]! * py + m[9]! * pz + m[13]!;
+      const clipZ = m[2]! * px + m[6]! * py + m[10]! * pz + m[14]!;
+      const clipW = m[3]! * px + m[7]! * py + m[11]! * pz + m[15]!;
+      if (clipW <= 0) continue;
+      const invW = 1 / clipW;
+      const ndcZ = clipZ * invW;
+      if (ndcZ < -1 || ndcZ > 1) continue;
+
+      const sx = (clipX * invW * 0.5 + 0.5) * viewportWidth;
+      const sy = (1 - (clipY * invW * 0.5 + 0.5)) * viewportHeight;
+      const distPx = Math.hypot(sx - screenX, sy - screenY);
+      const hitThreshold = Math.max(14, Math.min(28, 10 + r.event.magnitude * 2.5));
+      if (distPx <= hitThreshold && (!best || distPx < best.distancePx)) {
+        best = { event: r.event, distancePx: distPx };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Click-only 2D screen-space segment distance picker across all submarine cables
+   * with Earth hemisphere occlusion culling.
+   */
+  public pickCableAtScreenPoint(
+    screenX: number,
+    screenY: number,
+    viewportWidth: number,
+    viewportHeight: number,
+    camera: THREE.Camera,
+    thresholdPx = 10,
+  ): PickedCable | null {
+    if (this.disposed || !this.cablesLine.visible || this.cableIndex.length === 0) return null;
+    if (viewportWidth <= 0 || viewportHeight <= 0) return null;
+
+    camera.updateMatrixWorld();
+    this.viewProjectionMatrix.multiplyMatrices(
+      camera.projectionMatrix,
+      camera.matrixWorldInverse,
+    );
+    const m = this.viewProjectionMatrix.elements;
+    const camX = camera.position.x;
+    const camY = camera.position.y;
+    const camZ = camera.position.z;
+    const camLen = Math.hypot(camX, camY, camZ) || 1;
+    // Points on sphere of radius R are visible from camera distance D iff dot(p_unit, cam_unit) >= R / D
+    const horizonCos = (EARTH_RADIUS_SCENE / Math.max(EARTH_RADIUS_SCENE + 0.1, camLen)) - 0.03;
+    const camUx = camX / camLen;
+    const camUy = camY / camLen;
+    const camUz = camZ / camLen;
+    const invCableR = 1 / EARTH_RADIUS_CABLES;
+    const thresholdSq = thresholdPx * thresholdPx;
+
+    let bestCable: SubmarineCableSummary | null = null;
+    let bestDistSq = thresholdSq;
+
+    for (const rec of this.cableIndex) {
+      const segs = rec.segmentPositions;
+      for (let i = 0; i < segs.length; i += 6) {
+        const ax = segs[i]!;
+        const ay = segs[i + 1]!;
+        const az = segs[i + 2]!;
+        const bx = segs[i + 3]!;
+        const by = segs[i + 4]!;
+        const bz = segs[i + 5]!;
+
+        // Fast horizon backface cull
+        const dotA = (ax * camUx + ay * camUy + az * camUz) * invCableR;
+        const dotB = (bx * camUx + by * camUy + bz * camUz) * invCableR;
+        if (dotA < horizonCos && dotB < horizonCos) continue;
+
+        const wA = m[3]! * ax + m[7]! * ay + m[11]! * az + m[15]!;
+        const wB = m[3]! * bx + m[7]! * by + m[11]! * bz + m[15]!;
+        if (wA <= 0 || wB <= 0) continue;
+
+        const invWA = 1 / wA;
+        const invWB = 1 / wB;
+        const sax = ((m[0]! * ax + m[4]! * ay + m[8]! * az + m[12]!) * invWA * 0.5 + 0.5) * viewportWidth;
+        const say = (1 - ((m[1]! * ax + m[5]! * ay + m[9]! * az + m[13]!) * invWA * 0.5 + 0.5)) * viewportHeight;
+        const sbx = ((m[0]! * bx + m[4]! * by + m[8]! * bz + m[12]!) * invWB * 0.5 + 0.5) * viewportWidth;
+        const sby = (1 - ((m[1]! * bx + m[5]! * by + m[9]! * bz + m[13]!) * invWB * 0.5 + 0.5)) * viewportHeight;
+
+        const dSq = pointToSegmentDistSq2D(screenX, screenY, sax, say, sbx, sby);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestCable = rec.summary;
+        }
+      }
+    }
+
+    return bestCable ? { cable: bestCable, distancePx: Math.sqrt(bestDistSq) } : null;
   }
 
   public setEarthquakes(
@@ -468,6 +827,9 @@ export class StaticLayers {
     });
 
     this.syncEarthquakeBuffers();
+    if (this.selectedEarthquakeId) {
+      this.setSelectedEarthquakeId(this.selectedEarthquakeId);
+    }
   }
 
   /**
@@ -491,6 +853,9 @@ export class StaticLayers {
     }
 
     this.syncEarthquakeBuffers();
+    if (this.selectedEarthquakeId) {
+      this.setSelectedEarthquakeId(this.selectedEarthquakeId);
+    }
   }
 
   private syncEarthquakeBuffers(): void {
@@ -516,10 +881,12 @@ export class StaticLayers {
 
   public setCablesVisible(visible: boolean): void {
     this.cablesLine.visible = visible;
+    this.selectedCableLine.visible = visible && this.selectedCableId !== null;
   }
 
   public setEarthquakesVisible(visible: boolean): void {
     this.earthquakeMesh.visible = visible;
+    this.selectedQuakeReticle.visible = visible && this.selectedEarthquakeId !== null;
   }
 
   public getCableCount(): number {
@@ -566,11 +933,19 @@ export class StaticLayers {
     this.cablesLine.geometry.dispose();
     this.cablesLine.material.dispose();
 
+    this.group.remove(this.selectionGroup);
+    this.selectedCableLine.geometry.dispose();
+    this.selectedCableLine.material.dispose();
+    this.selectedQuakeReticle.geometry.dispose();
+    this.selectedQuakeReticle.material.dispose();
+
     this.group.remove(this.earthquakeMesh);
     this.earthquakeMesh.dispose();
     this.quadGeometry.dispose();
     this.rippleMaterial.dispose();
 
+    this.cableIndex = [];
+    this.cableById.clear();
     this.ripples = [];
   }
 }

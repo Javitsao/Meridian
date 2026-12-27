@@ -2,7 +2,11 @@ import {
   QUALITY_PROFILES,
   type QualityOverride,
   type QualityTier,
+  type ServerMode,
+  type SurfaceMapStyle,
 } from '@meridian/shared';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { getMessages, type Locale } from '../i18n/translations';
 import {
   useMeridianStore,
   type LayerVisibility,
@@ -40,6 +44,19 @@ export const QUALITY_OVERRIDE_OPTIONS: ReadonlyArray<{
   { value: 'low', label: 'LOW' },
 ] as const;
 
+export const MAP_STYLE_OPTIONS: readonly SurfaceMapStyle[] = [
+  'satellite',
+  'hybrid',
+  'osm',
+  'topo',
+  'dark',
+  'globe',
+] as const;
+
+const INITIAL_SEARCH_VISIBLE = 20;
+const SEARCH_PAGE_STEP = 30;
+const MAX_CUSTOM_ALTITUDE_M = 20_000;
+
 export interface LayerPanelCounts {
   visibleSatellites: number;
   totalSatellites: number;
@@ -56,22 +73,41 @@ export interface LayerPanelViewProps {
   counts: LayerPanelCounts;
   filters: EntityFilters;
   searchMatches: readonly SearchMatchItem[];
+  searchTotalCount?: number;
+  unfilteredSearchCount?: number;
   onToggleLayer: (layer: keyof LayerVisibility) => void;
   onSelectSatelliteGroup: (group: string) => void;
   onSetMinFlightAltitudeM: (altM: number) => void;
   onSetSearchQuery: (query: string) => void;
   onResetFilters: () => void;
-  onSelectSearchMatch?: (kind: SearchMatchItem['kind'], id: number) => void;
+  onClearFiltersAndShowAll?: () => void;
+  onSelectSearchMatch?: (kind: SearchMatchItem['kind'], id: number | string) => void;
   qualityTier?: QualityTier;
   qualityOverride?: QualityOverride;
   bloomEnabled?: boolean;
   effectiveDprCap?: number;
   autoDegraded?: boolean;
   onSetQualityOverride?: (override: QualityOverride) => void;
+  dayNightEnabled?: boolean;
+  onSetDayNightEnabled?: (enabled: boolean) => void;
+  mapStyle?: SurfaceMapStyle;
+  activeTileZoom?: number | null;
+  onSetMapStyle?: (style: SurfaceMapStyle) => void;
+  serverMode?: ServerMode;
+  feedSwitching?: boolean;
+  onSetFeedMode?: (mode: 'replay' | 'hybrid') => void;
+  onCollapse?: () => void;
+  locale?: Locale;
 }
 
-function formatLayerCount(key: keyof LayerVisibility, counts: LayerPanelCounts, visible: boolean): string {
-  if (!visible) return 'OFF';
+function formatLayerCount(
+  key: keyof LayerVisibility,
+  counts: LayerPanelCounts,
+  visible: boolean,
+  onLabel: string,
+  offLabel: string,
+): string {
+  if (!visible) return offLabel;
   switch (key) {
     case 'satellites':
       return counts.visibleSatellites !== counts.totalSatellites
@@ -90,8 +126,17 @@ function formatLayerCount(key: keyof LayerVisibility, counts: LayerPanelCounts, 
     case 'earthquakes':
       return counts.earthquakes.toLocaleString('en-US');
     case 'clouds':
-      return 'ON';
+      return onLabel;
   }
+}
+
+function parseClampedAltitude(raw: string): number | null {
+  const trimmed = raw.trim().replace(/,/g, '');
+  if (trimmed.length === 0) return 0;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  if (num <= 0) return 0;
+  return Math.min(MAX_CUSTOM_ALTITUDE_M, Math.round(num));
 }
 
 export function LayerPanelView({
@@ -99,11 +144,14 @@ export function LayerPanelView({
   counts,
   filters,
   searchMatches,
+  searchTotalCount = searchMatches.length,
+  unfilteredSearchCount = searchTotalCount,
   onToggleLayer,
   onSelectSatelliteGroup,
   onSetMinFlightAltitudeM,
   onSetSearchQuery,
   onResetFilters,
+  onClearFiltersAndShowAll,
   onSelectSearchMatch,
   qualityTier = 'high',
   qualityOverride = 'auto',
@@ -111,32 +159,164 @@ export function LayerPanelView({
   effectiveDprCap = QUALITY_PROFILES.high.maxDpr,
   autoDegraded = false,
   onSetQualityOverride,
+  dayNightEnabled = true,
+  onSetDayNightEnabled,
+  mapStyle = 'satellite',
+  activeTileZoom = null,
+  onSetMapStyle,
+  serverMode = 'replay',
+  feedSwitching = false,
+  onSetFeedMode,
+  onCollapse,
+  locale = 'en',
 }: LayerPanelViewProps) {
+  const messages = getMessages(locale);
+  const t = messages.layers;
+  const topT = messages.topBar;
+  const appT = messages.app;
   const filtersActive = hasActiveEntityFilters(filters);
   const queryTrimmed = filters.searchQuery.trim();
+  const activeTierLabel = topT.qualityTiers[qualityTier].toUpperCase();
+
+  // Independent draft string for custom altitude editing so clearing/decimals/scientific notation never corrupt digits
+  const [altDraft, setAltDraft] = useState(String(filters.minFlightAltitudeM));
+  const [altFocused, setAltFocused] = useState(false);
+  const preFocusAltRef = useRef(filters.minFlightAltitudeM);
+  useEffect(() => {
+    if (!altFocused) {
+      setAltDraft(String(filters.minFlightAltitudeM));
+    }
+  }, [filters.minFlightAltitudeM, altFocused]);
+
+  // Search dropdown open/pagination/keyboard-selection state: collapses on match click/Enter, re-opens on typing/focus
+  const [resultsOpen, setResultsOpen] = useState(true);
+  const [visibleSearchLimit, setVisibleSearchLimit] = useState(INITIAL_SEARCH_VISIBLE);
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+  useEffect(() => {
+    setVisibleSearchLimit(INITIAL_SEARCH_VISIBLE);
+    setActiveSearchIndex(0);
+    if (queryTrimmed.length > 0) {
+      setResultsOpen(true);
+    }
+  }, [queryTrimmed]);
+
+  const handleAltChange = (raw: string) => {
+    setAltDraft(raw);
+    const parsed = parseClampedAltitude(raw);
+    if (parsed !== null) {
+      onSetMinFlightAltitudeM(parsed);
+    }
+  };
+
+  const commitAltDraft = () => {
+    setAltFocused(false);
+    const parsed = parseClampedAltitude(altDraft);
+    const committed = parsed !== null ? parsed : preFocusAltRef.current;
+    onSetMinFlightAltitudeM(committed);
+    setAltDraft(String(committed));
+  };
+
+  const handleAltKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Enter') {
+      commitAltDraft();
+      event.currentTarget.blur();
+    } else if (event.key === 'Escape') {
+      event.stopPropagation();
+      commitAltDraft();
+      event.currentTarget.blur();
+    }
+  };
+
+  const displayedMatches = searchMatches.slice(0, visibleSearchLimit);
+  const clampedActiveSearchIndex =
+    displayedMatches.length > 0
+      ? Math.max(0, Math.min(displayedMatches.length - 1, activeSearchIndex))
+      : 0;
+
+  const selectSearchMatchItem = (match: SearchMatchItem) => {
+    onSelectSearchMatch?.(match.kind, match.id);
+    onSetSearchQuery('');
+    setResultsOpen(false);
+    setActiveSearchIndex(0);
+  };
+
+  const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown') {
+      if (queryTrimmed.length > 0 && displayedMatches.length > 0) {
+        event.preventDefault();
+        setResultsOpen(true);
+        setActiveSearchIndex((prev) => (prev + 1) % displayedMatches.length);
+      }
+    } else if (event.key === 'ArrowUp') {
+      if (queryTrimmed.length > 0 && displayedMatches.length > 0) {
+        event.preventDefault();
+        setResultsOpen(true);
+        setActiveSearchIndex((prev) => (prev - 1 + displayedMatches.length) % displayedMatches.length);
+      }
+    } else if (event.key === 'Enter') {
+      if (resultsOpen && queryTrimmed.length > 0 && displayedMatches.length > 0) {
+        event.preventDefault();
+        const chosen = displayedMatches[clampedActiveSearchIndex] ?? displayedMatches[0];
+        if (chosen) {
+          selectSearchMatchItem(chosen);
+        }
+      }
+    } else if (event.key === 'Escape') {
+      event.stopPropagation();
+      if (filters.searchQuery.length > 0) {
+        onSetSearchQuery('');
+      } else {
+        event.currentTarget.blur();
+      }
+    }
+  };
+
+  const remainingShownPool = Math.max(0, searchMatches.length - displayedMatches.length);
+  const totalCountDisplay = Math.max(searchTotalCount, searchMatches.length);
+  const anyLayerHidden =
+    !layers.satellites || !layers.flights || !layers.ships || !layers.cables || !layers.earthquakes;
+  const hasRestrictingFilters =
+    filters.satelliteGroup !== 'ALL' || filters.minFlightAltitudeM > 0 || anyLayerHidden;
 
   return (
     <aside
-      className="pointer-events-auto fixed left-4 top-20 z-20 max-h-[calc(100vh-9.5rem)] w-72 overflow-y-auto border border-hud-border bg-hud-panel p-3.5 text-xs backdrop-blur-sm"
-      aria-label="Layers and Filters"
+      id="meridian-layer-panel"
+      className="hud-scroll pointer-events-auto max-h-full w-64 shrink-0 overflow-y-auto border border-hud-border bg-hud-panel p-2 text-xs backdrop-blur-sm lg:w-72"
+      aria-label={t.ariaLabel}
       data-testid="meridian-layer-panel"
     >
-      <div className="flex items-center justify-between border-b border-hud-border/60 pb-2">
-        <span className="font-semibold tracking-widest text-hud-accent">LAYERS &amp; FILTERS</span>
-        {filtersActive && (
-          <button
-            type="button"
-            onClick={onResetFilters}
-            data-testid="filter-reset-btn"
-            className="border border-hud-amber/60 bg-hud-amber/10 px-1.5 py-0.5 text-[10px] tracking-wider text-hud-amber transition hover:bg-hud-amber/20"
-          >
-            RESET
-          </button>
-        )}
+      <div className="flex items-center justify-between border-b border-hud-border/60 pb-1.5">
+        <h2 className="text-xs font-semibold tracking-widest text-hud-accent">{t.title}</h2>
+        <div className="flex items-center gap-1">
+          {filtersActive && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              data-testid="filter-reset-btn"
+              className="border border-hud-amber/60 bg-hud-amber/10 px-1.5 py-0.5 text-[10px] tracking-wider text-hud-amber transition hover:bg-hud-amber/20"
+            >
+              {t.reset}
+            </button>
+          )}
+          {onCollapse && (
+            <button
+              type="button"
+              onClick={onCollapse}
+              aria-expanded={true}
+              aria-controls="meridian-layer-panel"
+              aria-label={appT.collapseLeftPanel}
+              title={appT.collapseLeftPanel}
+              data-testid="collapse-left-panel"
+              className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-hud-accent hover:text-hud-accent"
+            >
+              «
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* 6 Independent Layer Toggles */}
-      <div className="mt-2.5 space-y-1">
+      {/* 6 Independent Layer Toggles (compact 2-column grid keeps settings above the fold on 720p laptops) */}
+      <div className="mt-2 grid grid-cols-2 gap-1">
         {LAYER_TOGGLE_ITEMS.map((item) => {
           const isVisible = layers[item.key];
           return (
@@ -145,24 +325,25 @@ export function LayerPanelView({
               type="button"
               onClick={() => onToggleLayer(item.key)}
               aria-pressed={isVisible}
+              title={t.layerTooltips[item.key]}
               data-testid={`layer-toggle-${item.key}`}
-              className={`flex w-full items-center justify-between border px-2 py-1.5 text-left transition ${
+              className={`flex min-w-0 items-center justify-between gap-1 border px-1.5 py-1 text-left text-[11px] transition ${
                 isVisible
                   ? 'border-hud-border/70 bg-slate-900/75 text-slate-100 hover:border-hud-accent'
-                  : 'border-hud-border/30 bg-slate-950/40 text-slate-500 hover:border-hud-border/60 hover:text-slate-300'
+                  : 'border-hud-border/30 bg-slate-950/40 text-slate-400 hover:border-hud-border/60 hover:text-slate-200'
               }`}
             >
-              <span className="flex items-center gap-2">
+              <span className="flex min-w-0 items-center gap-1.5">
                 <span
-                  className={`h-2 w-2 rounded-full ${isVisible ? item.dotClass : 'bg-slate-600'}`}
+                  className={`h-2 w-2 shrink-0 rounded-full ${isVisible ? item.dotClass : 'bg-slate-600'}`}
                 />
-                <span className="uppercase tracking-wider">{item.label}</span>
+                <span className="truncate tracking-wide">{t.names[item.key]}</span>
               </span>
               <span
-                className="text-[11px] tabular-nums text-slate-300"
+                className="shrink-0 text-[10px] tabular-nums text-slate-300"
                 data-testid={`layer-count-${item.key}`}
               >
-                {formatLayerCount(item.key, counts, isVisible)}
+                {formatLayerCount(item.key, counts, isVisible, t.on, t.off)}
               </span>
             </button>
           );
@@ -170,85 +351,162 @@ export function LayerPanelView({
       </div>
 
       {/* Entity Search (Callsign / NORAD ID / MMSI) */}
-      <div className="mt-3 border-t border-hud-border/40 pt-2.5">
+      <div className="mt-2 border-t border-hud-border/40 pt-1.5">
         <label
           htmlFor="meridian-entity-search"
-          className="mb-1.5 block text-[10px] tracking-widest text-slate-400"
+          className="mb-1 block text-[10px] tracking-widest text-slate-300"
         >
-          SEARCH (CALLSIGN / NORAD / MMSI)
+          {t.searchLabel}
         </label>
         <div className="flex items-center gap-1">
           <input
             id="meridian-entity-search"
             type="text"
+            role="combobox"
+            aria-expanded={queryTrimmed.length > 0 && resultsOpen}
+            aria-controls="meridian-search-results-listbox"
+            aria-autocomplete="list"
+            aria-label={t.searchLabel}
             value={filters.searchQuery}
-            onChange={(e) => onSetSearchQuery(e.target.value)}
-            placeholder="e.g. ISS, 25544, EVA, 987654321"
+            onFocus={() => {
+              if (queryTrimmed.length > 0) setResultsOpen(true);
+            }}
+            onChange={(e) => {
+              setResultsOpen(true);
+              setActiveSearchIndex(0);
+              onSetSearchQuery(e.target.value);
+            }}
+            onKeyDown={handleSearchKeyDown}
+            placeholder={t.searchPlaceholder}
             data-testid="filter-search-input"
-            className="w-full border border-hud-border/60 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 outline-none focus:border-hud-accent"
+            className="w-full border border-hud-border/60 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-100 placeholder-slate-400 focus:border-hud-accent"
           />
           {queryTrimmed.length > 0 && (
             <button
               type="button"
+              tabIndex={-1}
               onClick={() => onSetSearchQuery('')}
-              aria-label="Clear search query"
+              aria-label={t.clearSearchAria}
+              title={t.clearSearchAria}
               data-testid="filter-search-clear"
               className="border border-hud-border/60 px-1.5 py-1 text-[10px] text-slate-300 hover:border-hud-accent hover:text-hud-accent"
             >
-              X
+              ×
             </button>
           )}
         </div>
 
-        {queryTrimmed.length > 0 && (
+        {queryTrimmed.length > 0 && resultsOpen && (
           <div
-            className="mt-1.5 max-h-28 space-y-1 overflow-y-auto border border-hud-border/40 bg-slate-950/70 p-1"
+            id="meridian-search-results-listbox"
+            role="listbox"
+            className="hud-scroll mt-1.5 max-h-36 space-y-1 overflow-y-auto border border-hud-border/40 bg-slate-950/80 p-1"
             data-testid="filter-search-results"
           >
             {searchMatches.length === 0 ? (
-              <div className="px-1.5 py-1 text-[11px] text-slate-400">No matching entities.</div>
-            ) : (
-              searchMatches.map((match) => {
-                const tag =
-                  match.kind === 'flights' ? 'FLT' : match.kind === 'ships' ? 'SHP' : 'SAT';
-                const tagClass =
-                  match.kind === 'flights'
-                    ? 'text-amber-300'
-                    : match.kind === 'ships'
-                      ? 'text-emerald-300'
-                      : 'text-sky-300';
-                return (
+              <div
+                role="status"
+                aria-live="polite"
+                className="space-y-1.5 px-1.5 py-1 text-[11px] text-slate-300"
+              >
+                <div>
+                  {hasRestrictingFilters && unfilteredSearchCount > 0
+                    ? t.filteredZeroHint(unfilteredSearchCount)
+                    : t.noMatches}
+                </div>
+                {hasRestrictingFilters && unfilteredSearchCount > 0 && (
                   <button
-                    key={`${match.kind}-${match.id}`}
                     type="button"
-                    onClick={() => onSelectSearchMatch?.(match.kind, match.id)}
-                    data-testid={`search-match-${match.kind}-${match.id}`}
-                    className="flex w-full items-center justify-between gap-2 px-1.5 py-1 text-left text-[11px] transition hover:bg-hud-accent/15"
+                    onClick={() =>
+                      onClearFiltersAndShowAll ? onClearFiltersAndShowAll() : onResetFilters()
+                    }
+                    data-testid="search-clear-filters-btn"
+                    className="border border-hud-amber/70 bg-hud-amber/15 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-hud-amber transition hover:bg-hud-amber/25"
                   >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span className={`text-[10px] font-semibold ${tagClass}`}>{tag}</span>
-                      <span className="truncate text-slate-100">{match.label}</span>
-                    </span>
-                    <span className="shrink-0 text-[10px] tabular-nums text-slate-400">
-                      {match.detail}
-                    </span>
+                    {t.clearFiltersAndShowAll}
                   </button>
-                );
-              })
+                )}
+              </div>
+            ) : (
+              <>
+                {displayedMatches.map((match, matchIndex) => {
+                  const isActiveMatch = matchIndex === clampedActiveSearchIndex;
+                  const tag =
+                    match.kind === 'flights'
+                      ? topT.fltLabel
+                      : match.kind === 'ships'
+                        ? topT.shpLabel
+                        : match.kind === 'cables'
+                          ? topT.cblLabel
+                          : match.kind === 'earthquakes'
+                            ? topT.eqLabel
+                            : topT.satLabel;
+                  const tagClass =
+                    match.kind === 'flights'
+                      ? 'text-amber-300'
+                      : match.kind === 'ships'
+                        ? 'text-emerald-300'
+                        : match.kind === 'cables'
+                          ? 'text-cyan-300'
+                          : match.kind === 'earthquakes'
+                            ? 'text-orange-300'
+                            : 'text-sky-300';
+                  return (
+                    <button
+                      key={`${match.kind}-${match.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isActiveMatch}
+                      onMouseEnter={() => setActiveSearchIndex(matchIndex)}
+                      onClick={() => selectSearchMatchItem(match)}
+                      data-testid={`search-match-${match.kind}-${match.id}`}
+                      className={`flex w-full items-center justify-between gap-2 px-1.5 py-1 text-left text-[11px] transition hover:bg-hud-accent/15 ${
+                        isActiveMatch ? 'border-l-2 border-hud-accent bg-hud-accent/15' : ''
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className={`text-[10px] font-semibold ${tagClass}`}>{tag}</span>
+                        <span className="truncate text-slate-100">{match.label}</span>
+                      </span>
+                      <span className="shrink-0 text-[10px] tabular-nums text-slate-400">
+                        {match.detail}
+                      </span>
+                    </button>
+                  );
+                })}
+                {totalCountDisplay > displayedMatches.length && (
+                  <div
+                    className="flex items-center justify-between border-t border-hud-border/30 px-1.5 pt-1 text-[10px] text-slate-400"
+                    data-testid="search-results-footer"
+                  >
+                    <span>{t.showingOf(displayedMatches.length, totalCountDisplay)}</span>
+                    {remainingShownPool > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleSearchLimit((n) => n + SEARCH_PAGE_STEP)}
+                        data-testid="search-load-more-btn"
+                        className="border border-hud-border/60 px-1.5 py-0.5 text-[10px] text-hud-accent transition hover:border-hud-accent"
+                      >
+                        {t.showMore(Math.min(SEARCH_PAGE_STEP, remainingShownPool))}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
       </div>
 
       {/* Satellite Group Filter */}
-      <div className="mt-3 border-t border-hud-border/40 pt-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-slate-400">
-          <span>SATELLITE GROUP</span>
+      <div className="mt-2 border-t border-hud-border/40 pt-1.5">
+        <div className="mb-1 flex items-center justify-between text-[10px] tracking-widest text-slate-300">
+          <h3>{t.satGroupTitle}</h3>
           <span className="tabular-nums text-sky-300" data-testid="filter-sat-visible-count">
             {counts.visibleSatellites.toLocaleString('en-US')}
           </span>
         </div>
-        <div className="flex flex-wrap gap-1">
+        <div className="flex flex-wrap gap-1" role="group" aria-label={t.satGroupAria}>
           {SATELLITE_GROUP_OPTIONS.map((group) => {
             const active = filters.satelliteGroup === group;
             return (
@@ -264,7 +522,7 @@ export function LayerPanelView({
                     : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-accent/70 hover:text-slate-100'
                 }`}
               >
-                {group}
+                {t.satGroups[group] ?? group}
               </button>
             );
           })}
@@ -272,68 +530,78 @@ export function LayerPanelView({
       </div>
 
       {/* Flight Minimum Altitude Filter */}
-      <div className="mt-3 border-t border-hud-border/40 pt-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-slate-400">
-          <span>FLIGHT MIN ALTITUDE</span>
+      <div className="mt-2 border-t border-hud-border/40 pt-1.5">
+        <div className="mb-1 flex items-center justify-between text-[10px] tracking-widest text-slate-300">
+          <h3>{t.flightMinAltTitle}</h3>
           <span className="tabular-nums text-amber-300" data-testid="filter-flight-visible-count">
             {counts.visibleFlights.toLocaleString('en-US')}
           </span>
         </div>
-        <div className="grid grid-cols-4 gap-1">
+        <div className="grid grid-cols-4 gap-1" role="group" aria-label={t.flightMinAltAria}>
           {FLIGHT_ALTITUDE_PRESETS.map((preset) => {
             const active = filters.minFlightAltitudeM === preset.meters;
+            const presetLabel = preset.meters === 0 ? t.allPreset : preset.label;
             return (
               <button
                 key={preset.meters}
                 type="button"
-                onClick={() => onSetMinFlightAltitudeM(preset.meters)}
+                onClick={() => {
+                  onSetMinFlightAltitudeM(preset.meters);
+                  setAltDraft(String(preset.meters));
+                }}
                 aria-pressed={active}
                 data-testid={`filter-flight-alt-${preset.meters}`}
-                className={`border px-1 py-1 text-[10px] tabular-nums transition ${
+                className={`border px-1 py-0.5 text-[10px] tabular-nums transition ${
                   active
                     ? 'border-hud-amber bg-hud-amber/20 font-semibold text-hud-amber'
                     : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-amber/70 hover:text-slate-100'
                 }`}
               >
-                {preset.label}
+                {presetLabel}
               </button>
             );
           })}
         </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
-          <label htmlFor="meridian-flight-alt-input">CUSTOM (m)</label>
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-300">
+          <label htmlFor="meridian-flight-alt-input">{t.customAltLabel}</label>
           <input
             id="meridian-flight-alt-input"
-            type="number"
-            min={0}
-            max={20000}
-            step={500}
-            value={filters.minFlightAltitudeM}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              onSetMinFlightAltitudeM(Number.isFinite(parsed) && parsed >= 0 ? parsed : 0);
+            type="text"
+            inputMode="decimal"
+            role="spinbutton"
+            aria-label={t.customAltAria}
+            aria-valuemin={0}
+            aria-valuemax={MAX_CUSTOM_ALTITUDE_M}
+            aria-valuenow={filters.minFlightAltitudeM}
+            value={altDraft}
+            onFocus={() => {
+              preFocusAltRef.current = filters.minFlightAltitudeM;
+              setAltFocused(true);
             }}
+            onChange={(e) => handleAltChange(e.target.value)}
+            onBlur={commitAltDraft}
+            onKeyDown={handleAltKeyDown}
             data-testid="filter-flight-alt-input"
-            className="w-24 border border-hud-border/60 bg-slate-950/80 px-1.5 py-0.5 text-right text-[11px] tabular-nums text-slate-100 outline-none focus:border-hud-amber"
+            className="w-24 border border-hud-border/60 bg-slate-950/80 px-1.5 py-0.5 text-right text-[11px] tabular-nums text-slate-100 focus:border-hud-amber"
           />
         </div>
       </div>
 
       {/* Phase 4: Selective Bloom & Quality Auto-Degradation Controls (AC-17) */}
       <div
-        className="mt-3 border-t border-hud-border/40 pt-2.5"
+        className="mt-2 border-t border-hud-border/40 pt-1.5"
         data-testid="meridian-quality-section"
       >
-        <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-slate-400">
-          <span>RENDER QUALITY</span>
+        <div className="mb-1 flex items-center justify-between text-[10px] tracking-widest text-slate-300">
+          <h3>{t.renderQualityTitle}</h3>
           <span
             className={autoDegraded ? 'font-semibold text-hud-amber' : 'text-hud-accent'}
             data-testid="quality-active-tier"
           >
-            {autoDegraded ? `AUTO-DEGRADED (${qualityTier.toUpperCase()})` : qualityTier.toUpperCase()}
+            {autoDegraded ? t.autoDegraded(activeTierLabel) : activeTierLabel}
           </span>
         </div>
-        <div className="grid grid-cols-4 gap-1">
+        <div className="grid grid-cols-4 gap-1" role="group" aria-label={t.renderQualityTitle}>
           {QUALITY_OVERRIDE_OPTIONS.map((option) => {
             const active = qualityOverride === option.value;
             return (
@@ -343,25 +611,163 @@ export function LayerPanelView({
                 onClick={() => onSetQualityOverride?.(option.value)}
                 aria-pressed={active}
                 data-testid={`quality-mode-${option.value}`}
-                className={`border px-1 py-1 text-[10px] tracking-wider transition ${
+                className={`border px-1 py-0.5 text-[10px] tracking-wider transition ${
                   active
                     ? 'border-hud-accent bg-hud-accent/20 font-semibold text-hud-accent'
                     : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-accent/70 hover:text-slate-100'
                 }`}
               >
-                {option.label}
+                {t.qualityModes[option.value]}
               </button>
             );
           })}
         </div>
-        <div className="mt-1.5 flex items-center justify-between text-[10px] tabular-nums text-slate-400">
+        <div className="mt-1 flex items-center justify-between text-[10px] tabular-nums text-slate-300">
           <span
             className={bloomEnabled ? 'text-sky-300' : 'text-slate-400'}
+            title={t.tooltips.bloom}
             data-testid="quality-bloom-status"
           >
-            {bloomEnabled ? 'BLOOM ON' : 'BLOOM OFF'}
+            {bloomEnabled ? t.bloomOn : t.bloomOff}
           </span>
-          <span data-testid="quality-dpr-cap">DPR &lt;= {effectiveDprCap.toFixed(2)}x</span>
+          <span title={t.tooltips.dpr} data-testid="quality-dpr-cap">
+            {t.dprCap(effectiveDprCap.toFixed(2))}
+          </span>
+        </div>
+      </div>
+
+      {/* Earth Day/Night Terminator vs Full Daylight Toggle */}
+      <div
+        className="mt-2 border-t border-hud-border/40 pt-1.5"
+        data-testid="meridian-lighting-section"
+      >
+        <h3 className="mb-1 text-[10px] tracking-widest text-slate-300" title={t.tooltips.lighting}>
+          {t.lightingTitle}
+        </h3>
+        <div className="grid grid-cols-2 gap-1" role="group" aria-label={t.lightingTitle}>
+          <button
+            type="button"
+            onClick={() => onSetDayNightEnabled?.(true)}
+            aria-pressed={dayNightEnabled}
+            title={t.tooltips.lighting}
+            data-testid="lighting-mode-daynight"
+            className={`border px-1.5 py-1 text-[10px] tracking-wider transition ${
+              dayNightEnabled
+                ? 'border-hud-accent bg-hud-accent/20 font-semibold text-hud-accent'
+                : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-accent/70 hover:text-slate-100'
+            }`}
+          >
+            {t.lightingDayNight}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSetDayNightEnabled?.(false)}
+            aria-pressed={!dayNightEnabled}
+            title={t.tooltips.lighting}
+            data-testid="lighting-mode-daylight"
+            className={`border px-1.5 py-1 text-[10px] tracking-wider transition ${
+              !dayNightEnabled
+                ? 'border-hud-amber bg-hud-amber/20 font-semibold text-hud-amber'
+                : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-amber/70 hover:text-slate-100'
+            }`}
+          >
+            {t.lightingDaylight}
+          </button>
+        </div>
+      </div>
+
+      {/* Switchable HD Surface Basemap Selector (Satellite / Hybrid / Streets / Topo / Dark / Offline) */}
+      <div
+        className="mt-2 border-t border-hud-border/40 pt-1.5"
+        data-testid="meridian-basemap-section"
+      >
+        <div className="mb-1 flex items-center justify-between text-[10px] tracking-widest text-slate-300">
+          <h3>{t.surfaceMapTitle}</h3>
+          {activeTileZoom !== null && mapStyle !== 'globe' && (
+            <span
+              className="tabular-nums font-semibold text-emerald-300"
+              data-testid="map-zoom-badge"
+            >
+              {t.mapZoomBadge(activeTileZoom)}
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-3 gap-1" role="group" aria-label={t.surfaceMapTitle}>
+          {MAP_STYLE_OPTIONS.map((style) => {
+            const active = mapStyle === style;
+            return (
+              <button
+                key={style}
+                type="button"
+                onClick={() => onSetMapStyle?.(style)}
+                aria-pressed={active}
+                title={t.mapStyleTooltips[style]}
+                data-testid={`map-style-${style}`}
+                className={`truncate border px-1 py-1 text-[10px] tracking-wide transition ${
+                  active
+                    ? style === 'globe'
+                      ? 'border-hud-amber bg-hud-amber/20 font-semibold text-hud-amber'
+                      : 'border-hud-accent bg-hud-accent/20 font-semibold text-hud-accent'
+                    : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-accent/70 hover:text-slate-100'
+                }`}
+              >
+                {t.mapStyles[style]}
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-1 text-[9.5px] leading-snug text-slate-400" data-testid="map-style-hint">
+          {mapStyle === 'globe' ? t.mapOfflineHint : t.mapZoomIdleHint}
+        </div>
+      </div>
+
+      {/* Telemetry Data Source Switcher (Offline Replay vs Live Public Feeds) */}
+      <div
+        className="mt-2 border-t border-hud-border/40 pt-1.5"
+        data-testid="meridian-feed-section"
+      >
+        <div className="mb-1 flex items-center justify-between text-[10px] tracking-widest text-slate-300">
+          <h3 title={t.tooltips.feed}>{t.dataFeedTitle}</h3>
+          {feedSwitching && (
+            <span className="text-hud-amber" data-testid="feed-switching-badge">
+              {t.dataFeedSwitching}
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-1" role="group" aria-label={t.dataFeedTitle}>
+          <button
+            type="button"
+            disabled={feedSwitching}
+            onClick={() => onSetFeedMode?.('replay')}
+            aria-pressed={serverMode === 'replay'}
+            title={t.tooltips.feed}
+            data-testid="feed-mode-replay"
+            className={`border px-1.5 py-1 text-[10px] tracking-wider transition disabled:opacity-60 ${
+              serverMode === 'replay'
+                ? 'border-hud-amber bg-hud-amber/20 font-semibold text-hud-amber'
+                : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-hud-amber/70 hover:text-slate-100'
+            }`}
+          >
+            {t.dataFeedReplay}
+          </button>
+          <button
+            type="button"
+            disabled={feedSwitching}
+            onClick={() => onSetFeedMode?.('hybrid')}
+            aria-pressed={serverMode !== 'replay'}
+            title={t.tooltips.feed}
+            data-testid="feed-mode-live"
+            className={`border px-1.5 py-1 text-[10px] tracking-wider transition disabled:opacity-60 ${
+              serverMode !== 'replay'
+                ? 'border-emerald-400 bg-emerald-500/20 font-semibold text-emerald-300'
+                : 'border-hud-border/50 bg-slate-900/60 text-slate-300 hover:border-emerald-400/70 hover:text-emerald-200'
+            }`}
+          >
+            {t.dataFeedLive}
+          </button>
+        </div>
+        <div className="mt-1 text-[10px] leading-snug text-slate-400" data-testid="feed-mode-hint">
+          {serverMode === 'replay' ? t.dataFeedReplayHint : t.dataFeedLiveHint}
         </div>
       </div>
     </aside>
@@ -369,13 +775,21 @@ export function LayerPanelView({
 }
 
 export interface LayerPanelProps {
-  onSelectSearchMatch?: (kind: SearchMatchItem['kind'], id: number) => void;
+  onSelectSearchMatch?: (kind: SearchMatchItem['kind'], id: number | string) => void;
+  onSetFeedMode?: (mode: 'replay' | 'hybrid') => void;
+  onCollapse?: () => void;
 }
 
-export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
+export function LayerPanel({
+  onSelectSearchMatch,
+  onSetFeedMode,
+  onCollapse,
+}: LayerPanelProps) {
   const layers = useMeridianStore((s) => s.layers);
   const filters = useMeridianStore((s) => s.filters);
   const searchMatches = useMeridianStore((s) => s.searchMatches);
+  const searchTotalCount = useMeridianStore((s) => s.searchTotalCount);
+  const unfilteredSearchCount = useMeridianStore((s) => s.unfilteredSearchCount);
   const visibleSatellites = useMeridianStore((s) => s.visibleSatelliteCount);
   const totalSatellites = useMeridianStore((s) => s.satelliteCount);
   const visibleFlights = useMeridianStore((s) => s.visibleFlightCount);
@@ -386,6 +800,7 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
   const earthquakes = useMeridianStore((s) => s.earthquakeCount);
 
   const toggleLayer = useMeridianStore((s) => s.toggleLayer);
+  const setLayerVisible = useMeridianStore((s) => s.setLayerVisible);
   const setSatelliteGroupFilter = useMeridianStore((s) => s.setSatelliteGroupFilter);
   const setMinFlightAltitudeM = useMeridianStore((s) => s.setMinFlightAltitudeM);
   const setSearchQuery = useMeridianStore((s) => s.setSearchQuery);
@@ -396,6 +811,24 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
   const effectiveDprCap = useMeridianStore((s) => s.effectiveDprCap);
   const autoDegraded = useMeridianStore((s) => s.autoDegraded);
   const setQualityOverride = useMeridianStore((s) => s.setQualityOverride);
+  const dayNightEnabled = useMeridianStore((s) => s.dayNightEnabled);
+  const setDayNightEnabled = useMeridianStore((s) => s.setDayNightEnabled);
+  const mapStyle = useMeridianStore((s) => s.mapStyle);
+  const activeTileZoom = useMeridianStore((s) => s.activeTileZoom);
+  const setMapStyle = useMeridianStore((s) => s.setMapStyle);
+  const serverMode = useMeridianStore((s) => s.serverMode);
+  const feedSwitching = useMeridianStore((s) => s.feedSwitching);
+  const locale = useMeridianStore((s) => s.locale);
+
+  const handleClearFiltersAndShowAll = () => {
+    setLayerVisible('satellites', true);
+    setLayerVisible('flights', true);
+    setLayerVisible('ships', true);
+    setLayerVisible('cables', true);
+    setLayerVisible('earthquakes', true);
+    setSatelliteGroupFilter('ALL');
+    setMinFlightAltitudeM(0);
+  };
 
   return (
     <LayerPanelView
@@ -412,11 +845,14 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
       }}
       filters={filters}
       searchMatches={searchMatches}
+      searchTotalCount={searchTotalCount}
+      unfilteredSearchCount={unfilteredSearchCount}
       onToggleLayer={toggleLayer}
       onSelectSatelliteGroup={setSatelliteGroupFilter}
       onSetMinFlightAltitudeM={setMinFlightAltitudeM}
       onSetSearchQuery={setSearchQuery}
       onResetFilters={resetFilters}
+      onClearFiltersAndShowAll={handleClearFiltersAndShowAll}
       onSelectSearchMatch={onSelectSearchMatch}
       qualityTier={qualityTier}
       qualityOverride={qualityOverride}
@@ -424,6 +860,16 @@ export function LayerPanel({ onSelectSearchMatch }: LayerPanelProps) {
       effectiveDprCap={effectiveDprCap}
       autoDegraded={autoDegraded}
       onSetQualityOverride={setQualityOverride}
+      dayNightEnabled={dayNightEnabled}
+      onSetDayNightEnabled={setDayNightEnabled}
+      mapStyle={mapStyle}
+      activeTileZoom={activeTileZoom}
+      onSetMapStyle={setMapStyle}
+      serverMode={serverMode}
+      feedSwitching={feedSwitching}
+      onSetFeedMode={onSetFeedMode}
+      onCollapse={onCollapse}
+      locale={locale}
     />
   );
 }

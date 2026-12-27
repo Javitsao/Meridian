@@ -4,6 +4,8 @@ import {
   filterFlights,
   filterSatellites,
   filterShips,
+  matchesCableSearch,
+  matchesEarthquakeSearch,
   matchesFlightFilter,
   matchesSatelliteFilter,
   matchesShipFilter,
@@ -123,5 +125,28 @@ describe('Entity Filter Predicates — Satellite Group, Flight Min Altitude & Un
         searchQuery: '987654',
       }),
     ).toBe(true);
+  });
+
+  it('matches submarine cables and earthquakes cleanly in unified search predicates', () => {
+    const cable = { id: 'asia-pacific-gateway-apg', name: 'Asia Pacific Gateway (APG)' };
+    expect(matchesCableSearch(cable, 'APG')).toBe(true);
+    expect(matchesCableSearch(cable, 'pacific-gateway')).toBe(true);
+    expect(matchesCableSearch(cable, 'transatlantic')).toBe(false);
+    expect(matchesCableSearch(cable, '   ')).toBe(false);
+
+    const quake = {
+      id: 'us7000m9g4',
+      place: '15 km S of Hualien City, Taiwan',
+      magnitude: 7.4,
+    };
+    expect(matchesEarthquakeSearch(quake, 'hualien')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, '花蓮')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, '台灣')).toBe(true);
+    expect(matchesCableSearch(cable, '太平洋')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, 'M7.4')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, 'M 7')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, 'us7000m9g4')).toBe(true);
+    expect(matchesEarthquakeSearch(quake, 'Iceland')).toBe(false);
+    expect(matchesEarthquakeSearch(quake, '')).toBe(false);
   });
 });

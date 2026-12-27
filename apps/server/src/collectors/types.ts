@@ -3,6 +3,7 @@ import type { DataSourceOrigin } from '@meridian/shared';
 export interface FetchResponseLike {
   ok: boolean;
   status: number;
+  headers?: { get(name: string): string | null };
   text(): Promise<string>;
   json(): Promise<unknown>;
 }

@@ -20,6 +20,30 @@ const availableTextures = {
   clouds: detectBundledTextureUrl('earth_clouds_4k'),
 };
 
+function resolveProxyTargets(): { http: string; ws: string } {
+  const defaultHttp = 'http://127.0.0.1:3001';
+  const defaultWs = 'ws://127.0.0.1:3001';
+  const raw = process.env.MERIDIAN_API_UPSTREAM?.trim();
+  if (!raw) {
+    return { http: defaultHttp, ws: defaultWs };
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { http: defaultHttp, ws: defaultWs };
+    }
+    const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    return {
+      http: parsed.origin,
+      ws: `${wsProtocol}//${parsed.host}`,
+    };
+  } catch {
+    return { http: defaultHttp, ws: defaultWs };
+  }
+}
+
+const proxyTargets = resolveProxyTargets();
+
 export default defineConfig({
   plugins: [react()],
   define: {
@@ -43,11 +67,12 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:3001',
+        target: proxyTargets.http,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://127.0.0.1:3001',
+        target: proxyTargets.ws,
+        changeOrigin: true,
         ws: true,
       },
     },
@@ -56,11 +81,12 @@ export default defineConfig({
     port: 4173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:3001',
+        target: proxyTargets.http,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://127.0.0.1:3001',
+        target: proxyTargets.ws,
+        changeOrigin: true,
         ws: true,
       },
     },

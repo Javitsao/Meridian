@@ -231,14 +231,21 @@ export class SatelliteLayer {
     return ids;
   }
 
+  public isNoradVisible(noradId: number): boolean {
+    const idx = this.noradToIndex.get(noradId);
+    if (idx === undefined) return false;
+    return this.visibleMask.length <= idx || this.visibleMask[idx] === 1;
+  }
+
   /**
    * Convert current propagated satellite 3D positions into sub-satellite geodetic
    * records for Spatial Radar Haversine queries.
    */
-  public getRadarInputs(): SatelliteRadarInput[] {
+  public getRadarInputs(onlyVisible = false): SatelliteRadarInput[] {
     const out: SatelliteRadarInput[] = [];
     const n = Math.min(this.count, this.catalog.length);
     for (let i = 0; i < n; i++) {
+      if (onlyVisible && this.visibleMask.length > i && this.visibleMask[i] === 0) continue;
       const off = i * 3;
       const x = this.positions[off]!;
       const y = this.positions[off + 1]!;

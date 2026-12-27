@@ -159,10 +159,14 @@ Total frame size = `16 + count * 24` bytes (5,000 entities = `120,016` bytes). D
 | :--- | :--- | :--- |
 | `/api/health` | `GET` | `200 OK`: `{ status: "ok", mode: "live" \| "replay" \| "hybrid", uptimeSec: number, counts: { satellites, flights, ships, earthquakes }, lastUpdated: { satellites, flights, ships, earthquakes } }` |
 | `/api/satellites/tle` | `GET` | `200 OK` (`text/plain`): TLE dataset. Headers: `X-Meridian-Source: live \| cache \| fallback`, `X-Meridian-Updated-At: <ISO8601>`. |
-| `/api/entities/:layer/:id` | `GET` | `layer ∈ {flights, ships}`, `id` = unsigned integer. `200 OK`: JSON metadata (`id`, `layer`, `callsign`, `name`, `originCountry`, `category`, `lat`, `lon`, `alt`, `heading`, `speed`, `lastSeenMs`). `400` on invalid params; `404` if unknown/evicted. |
-| `/api/earthquakes` | `GET` | `200 OK`: `{ source: "live" \| "cache" \| "fallback", updatedAt: string, events: EarthquakeEvent[] }`. |
+| `/api/entities/:layer/:id` | `GET` | `layer ∈ {flights, ships}`, `id` = unsigned integer. `200 OK`: JSON metadata (`id`, `layer`, `callsign`, `name`, `originCountry`, `category`, optional ADS-B/AIS extras, `lat`, `lon`, `alt`, `heading`, `speed`, `lastSeenMs`). `400` on invalid params; `404` if unknown/evicted. |
+| `/api/entities/:layer/:id/track` | `GET` | `200 OK`: `{ layer, entityId, source, points: EntityTrackPoint[] }` returning recorded/replay/live trajectory waypoints for 3D tracks & altitude sparklines. |
+| `/api/cables/:id` | `GET` | `200 OK`: cached TeleGeography submarine cable detail (`name`, `lengthLabel`, `owners`, `suppliers`, `rfs`, `landingPoints`) or `{ id, available: false, source: "fallback" }` offline. |
+| `/api/earthquakes` | `GET` | `200 OK`: `{ source: "live" \| "cache" \| "fallback", updatedAt: string, events: EarthquakeEvent[] }`. Optional `?at=<epochMs\|ISO>&windowHours=24` queries historical USGS FDSNWS window `[at - windowHours, at]`. |
+| `/api/history/status` | `GET` | `200 OK`: `{ hasRecordedHistory, recording, earliestMs, latestMs, flightFrameCount, shipFrameCount, maxRetentionSec, recordedTimestamps }` reflecting only real recorded telemetry frames. |
+| `/api/history/snapshot` | `GET` | `200 OK` (`?at=<epochMs\|ISO>&maxDriftMs=300000&windowHours=24`): `{ requestedMs, maxDriftMs, flights, ships, earthquakes, historyRange }` — returns nearest real recorded flight/ship frames (never synthetic demo fixtures) plus historical USGS earthquakes for `[at - windowHours, at]`. |
 | `/api/replay/status` | `GET` | `200 OK`: `{ mode: "live" \| "replay", recording: boolean, frameCount: number, durationSec: number }`. |
-| `/api/replay/mode` | `POST` | Body `{ mode: "live" \| "replay" }` -> switches active broadcast stream; returns updated status. |
+| `/api/replay/mode` | `POST` | Body `{ mode: "live" \| "replay" \| "hybrid", enableUpstream?: boolean }` -> switches active broadcast stream (and optional upstream collector polling); returns updated status. |
 | `/ws/telemetry` | `WebSocket` | Server pushes binary frames (`ArrayBuffer`) for flights (~10s cadence) and ships (~5s cadence), plus JSON text status envelopes `{ type: "status", mode, counts, serverTimeMs }`. On connect, server immediately pushes latest snapshots for flights and ships. |
 
 ### 4.3 Core Shared Domain Types (`packages/shared/src/types.ts`)

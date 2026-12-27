@@ -132,9 +132,9 @@ describe('Phase 4 Deployment Artifacts, Texture Fetch Script & README (AC-18)', 
       encoding: 'utf8',
     });
     expect(dryRunOut).toContain('Encoder:');
-    expect(dryRunOut).toContain('earth_day_4k.webp');
-    expect(dryRunOut).toContain('earth_night_4k.webp');
-    expect(dryRunOut).toContain('earth_clouds_4k.webp');
+    expect(dryRunOut).toMatch(/earth_day_4k\.(webp|jpg)/);
+    expect(dryRunOut).toMatch(/earth_night_4k\.(webp|jpg)/);
+    expect(dryRunOut).toMatch(/earth_clouds_4k\.(webp|png)/);
 
     // 3. Import CLI parser & manifest directly for zero-overhead deterministic flag & UAT boundary checks
     const scriptModule = (await import(pathToFileURL(scriptPath).href)) as {
@@ -213,12 +213,14 @@ describe('Phase 4 Deployment Artifacts, Texture Fetch Script & README (AC-18)', 
       'HOST',
       'PORT',
       'MERIDIAN_MODE',
+      'OPENWATERS_API_KEY',
       'AISSTREAM_API_KEY',
       'OPENSKY_USERNAME',
       'OPENSKY_PASSWORD',
       'OPENSKY_BBOX',
       'FLIGHT_TTL_MS',
       'SHIP_TTL_MS',
+      'MERIDIAN_HISTORY_MAX_DURATION_MS',
       'MERIDIAN_CACHE_DIR',
       'MERIDIAN_CORS_ORIGINS',
       'MERIDIAN_API_UPSTREAM',
@@ -227,11 +229,200 @@ describe('Phase 4 Deployment Artifacts, Texture Fetch Script & README (AC-18)', 
       expect(readme, `README.md should document ${envVar}`).toContain(envVar);
     }
 
-    // Deployment & texture fetch script references
+    // Deployment, texture & cable fetch script references
     expect(readme).toContain('apps/server/Dockerfile');
     expect(readme).toContain('apps/web/Dockerfile');
     expect(readme).toContain('scripts/fetch-textures.mjs');
+    expect(readme).toContain('scripts/fetch-cables.mjs');
+    expect(readme).toContain('/api/history/snapshot');
     expect(readme).toContain('docs/SPEC.md');
-    expect(readme).toContain('docs/ACCEPTANCE.md');
+    // Binary WebSocket wire format documentation
+    expect(readme).toContain('0x4D52');
+    expect(readme).toContain('getFloat64(4, true)');
+    expect(readme).toContain('upstreamEnabled');
+  });
+
+  it('verifies scripts/dev.mjs passes node --check and exposes full-stack dev upstream helpers', async () => {
+    const devScriptPath = resolve(REPO_ROOT, 'scripts/dev.mjs');
+    expect(existsSync(devScriptPath)).toBe(true);
+
+    execFileSync(process.execPath, ['--check', devScriptPath], {
+      cwd: REPO_ROOT,
+      stdio: 'pipe',
+    });
+
+    const helpOut = execFileSync(process.execPath, [devScriptPath, '--help'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(helpOut).toContain('pnpm dev');
+    expect(helpOut).toContain('pnpm dev:server');
+    expect(helpOut).toContain('pnpm dev:web');
+
+    const devModule = (await import(pathToFileURL(devScriptPath).href)) as {
+      normalizeDevHost: (raw: unknown) => string;
+      normalizeDevPort: (raw: unknown) => number;
+      validateDevHost: (raw: unknown) => string;
+      validateDevPort: (raw: unknown) => number;
+      validateDevMode: (raw: unknown) => string;
+      resolveProbeHost: (host: string) => string;
+      resolveApiUpstream: (env?: Record<string, string | undefined>) => {
+        host: string;
+        port: number;
+        probeHost: string;
+        httpUrl: string;
+        wsUrl: string;
+      };
+      parseDevArgs: (argv: string[]) => { help: boolean; webArgs: string[] };
+      probeBackendStatus: (
+        httpUrl: string,
+        timeoutMs?: number,
+        fetchFn?: typeof fetch,
+      ) => Promise<'meridian' | 'busy' | 'unreachable'>;
+      waitForBackendHealth: (
+        httpUrl: string,
+        options?: {
+          timeoutMs?: number;
+          pollIntervalMs?: number;
+          isAborted?: () => boolean;
+          fetchFn?: typeof fetch;
+        },
+      ) => Promise<boolean>;
+    };
+
+    expect(devModule.resolveApiUpstream({})).toEqual({
+      host: '127.0.0.1',
+      port: 3001,
+      probeHost: '127.0.0.1',
+      httpUrl: 'http://127.0.0.1:3001',
+      wsUrl: 'ws://127.0.0.1:3001',
+    });
+    expect(devModule.resolveApiUpstream({ HOST: '0.0.0.0', PORT: '3002' })).toEqual({
+      host: '0.0.0.0',
+      port: 3002,
+      probeHost: '127.0.0.1',
+      httpUrl: 'http://127.0.0.1:3002',
+      wsUrl: 'ws://127.0.0.1:3002',
+    });
+    expect(devModule.normalizeDevPort('not-a-port')).toBe(3001);
+    expect(devModule.normalizeDevPort('0')).toBe(3001);
+    expect(devModule.resolveProbeHost('::1')).toBe('[::1]');
+    expect(devModule.parseDevArgs(['--', '--host', '--port', '5174'])).toEqual({
+      help: false,
+      webArgs: ['--host', '--port', '5174'],
+    });
+    expect(devModule.parseDevArgs(['--help'])).toEqual({ help: true, webArgs: [] });
+    // UAT hardening: --help after `--` forwards to Vite instead of being intercepted; pre-`--` unknown flags fail fast
+    expect(devModule.parseDevArgs(['--', '--help'])).toEqual({ help: false, webArgs: ['--help'] });
+    expect(() => devModule.parseDevArgs(['--mode', 'live'])).toThrow(/MERIDIAN_MODE/);
+    expect(() => devModule.parseDevArgs(['--bogus'])).toThrow(/Unknown option/);
+    // UAT hardening: strict PORT & HOST validation in dev.mjs
+    expect(() => devModule.validateDevPort('abc')).toThrow(/Invalid PORT/);
+    expect(() => devModule.validateDevPort('99999')).toThrow(/Invalid PORT/);
+    expect(() => devModule.validateDevPort('0')).toThrow(/PORT=0 is not supported/);
+    expect(devModule.validateDevPort('3002')).toBe(3002);
+    expect(() => devModule.validateDevHost('http://127.0.0.1')).toThrow(/Invalid HOST/);
+    expect(() => devModule.validateDevHost('invalid host!')).toThrow(/Invalid HOST/);
+    expect(() => devModule.validateDevHost('127.0.0.1:3001')).toThrow(/Invalid HOST/);
+    expect(devModule.validateDevHost('[::1]')).toBe('::1');
+    expect(devModule.validateDevMode('HYBRID')).toBe('hybrid');
+    expect(devModule.validateDevMode(undefined)).toBe('replay');
+    expect(() => devModule.validateDevMode('bogus')).toThrow(/Invalid MERIDIAN_MODE/);
+
+    // Probe classification: meridian vs busy vs unreachable
+    const meridianFetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({ service: 'meridian-server', status: 'ok' }),
+      }) as Response) as unknown as typeof fetch;
+    const busyFetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({ service: 'other-service' }),
+      }) as Response) as unknown as typeof fetch;
+    const failingFetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+
+    expect(await devModule.probeBackendStatus('http://127.0.0.1:3001', 200, meridianFetch)).toBe(
+      'meridian',
+    );
+    expect(await devModule.probeBackendStatus('http://127.0.0.1:3001', 200, busyFetch)).toBe(
+      'busy',
+    );
+    expect(await devModule.probeBackendStatus('http://127.0.0.1:3001', 200, failingFetch)).toBe(
+      'unreachable',
+    );
+
+    // Health polling succeeds after transient boot failures
+    let attempts = 0;
+    const flakyHealthFetch = (async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw new Error('ECONNREFUSED');
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 'ok' }),
+      } as Response;
+    }) as unknown as typeof fetch;
+
+    expect(
+      await devModule.waitForBackendHealth('http://127.0.0.1:3001', {
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+        fetchFn: flakyHealthFetch,
+      }),
+    ).toBe(true);
+    expect(attempts).toBe(3);
+
+    // Root package.json dev script invokes scripts/dev.mjs
+    const rootPkg = JSON.parse(
+      readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8'),
+    ) as { scripts: Record<string, string> };
+    expect(rootPkg.scripts.dev).toBe('node scripts/dev.mjs');
+    expect(rootPkg.scripts['fetch:cables']).toBe('node scripts/fetch-cables.mjs');
+
+    // Verify scripts/fetch-cables.mjs passes node --check and --dry-run offline
+    const cableScriptPath = resolve(REPO_ROOT, 'scripts/fetch-cables.mjs');
+    expect(existsSync(cableScriptPath)).toBe(true);
+    execFileSync(process.execPath, ['--check', cableScriptPath], {
+      cwd: REPO_ROOT,
+      stdio: 'pipe',
+    });
+    const cableDryRun = execFileSync(process.execPath, [cableScriptPath, '--dry-run'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(cableDryRun).toContain('TeleGeography');
+    expect(cableDryRun).toContain('submarine_cables.geojson');
+
+    const cableDryRunForce = execFileSync(
+      process.execPath,
+      [cableScriptPath, '--dry-run', '--force'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(cableDryRunForce).toContain('would overwrite due to --force');
+
+    const cableModule = (await import(pathToFileURL(cableScriptPath).href)) as {
+      parseCliArgs: (argv: string[]) => { timeoutMs: number };
+      validateOutPath: (outPath: string) => void;
+    };
+    expect(() => cableModule.parseCliArgs(['--timeout-ms', '00001000'])).toThrow(/canonical positive integer/);
+
+    const tmpCableDir = mkdtempSync(resolve(tmpdir(), 'meridian-cable-cli-test-'));
+    try {
+      expect(() => cableModule.validateOutPath(tmpCableDir)).toThrow(/is a directory/);
+      const fileAsParent = resolve(tmpCableDir, 'regular-file');
+      writeFileSync(fileAsParent, 'x', 'utf8');
+      expect(() => cableModule.validateOutPath(resolve(fileAsParent, 'nested.geojson'))).toThrow(
+        /exists and is not a directory/,
+      );
+    } finally {
+      rmSync(tmpCableDir, { recursive: true, force: true });
+    }
   });
 });

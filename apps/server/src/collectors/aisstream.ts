@@ -132,7 +132,7 @@ export class AisStreamCollector implements TelemetryCollector<AisSnapshot> {
   private readonly cache: EntityCache<EntityMetadata>;
   private readonly apiKey?: string;
   private readonly url: string;
-  private readonly enableUpstream: boolean;
+  private enableUpstream: boolean;
   private readonly webSocketFactory: ClientWebSocketFactory | null;
   private readonly now: () => number;
 
@@ -173,6 +173,13 @@ export class AisStreamCollector implements TelemetryCollector<AisSnapshot> {
       source: this.source,
       updatedAt: this.updatedAt,
     };
+  }
+
+  public setUpstreamEnabled(enabled: boolean): void {
+    this.enableUpstream = enabled;
+    if (!enabled) {
+      this.stop();
+    }
   }
 
   public start(): void {

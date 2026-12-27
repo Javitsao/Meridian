@@ -21,6 +21,7 @@ export interface RadarEntityHit {
   label: string;
   sublabel?: string;
   distanceKm: number;
+  bearingDeg?: number;
   lat: number;
   lon: number;
   altKm?: number;
@@ -62,6 +63,16 @@ export interface SpatialRadarOutput {
 
 const DISTANCE_EPSILON_KM = 1e-9;
 
+function computeBearingDeg(lat1Deg: number, lon1Deg: number, lat2Deg: number, lon2Deg: number): number {
+  const phi1 = degToRad(lat1Deg);
+  const phi2 = degToRad(lat2Deg);
+  const dLambda = degToRad(lon2Deg - lon1Deg);
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  const deg = (radToDeg(Math.atan2(y, x)) + 360) % 360;
+  return Number.isFinite(deg) ? deg : 0;
+}
+
 function sortHits(hits: RadarEntityHit[]): RadarEntityHit[] {
   return hits.sort((a, b) => a.distanceKm - b.distanceKm || a.id - b.id);
 }
@@ -96,6 +107,7 @@ export function executeSpatialRadarQuery(input: SpatialRadarQueryInput): Spatial
         label: sat.name,
         sublabel: `${sat.group} · NORAD ${sat.noradId}`,
         distanceKm,
+        bearingDeg: computeBearingDeg(centerLat, centerLon, sat.lat, sat.lon),
         lat: sat.lat,
         lon: normalizeLongitudeDeg(sat.lon),
         altKm: sat.altKm,
@@ -118,6 +130,7 @@ export function executeSpatialRadarQuery(input: SpatialRadarQueryInput): Spatial
             ? `${Math.round(flt.alt).toLocaleString('en-US')} m`
             : undefined,
         distanceKm,
+        bearingDeg: computeBearingDeg(centerLat, centerLon, flt.lat, flt.lon),
         lat: flt.lat,
         lon: normalizeLongitudeDeg(flt.lon),
         altKm: typeof flt.alt === 'number' ? flt.alt / 1000 : undefined,
@@ -136,6 +149,7 @@ export function executeSpatialRadarQuery(input: SpatialRadarQueryInput): Spatial
         label: ship.name || ship.callsign || `MMSI-${ship.entityId}`,
         sublabel: `MMSI ${ship.entityId}`,
         distanceKm,
+        bearingDeg: computeBearingDeg(centerLat, centerLon, ship.lat, ship.lon),
         lat: ship.lat,
         lon: normalizeLongitudeDeg(ship.lon),
         altKm: 0,

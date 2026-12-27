@@ -51,6 +51,26 @@ const DEFAULT_CAPACITY = 10_000;
 const MIN_MOVEMENT_SQ = 1e-10;
 const WORLD_UP_Y = new THREE.Vector3(0, 1, 0);
 const POLE_FALLBACK_AXIS = new THREE.Vector3(1, 0, 0);
+export const REFERENCE_ENTITY_VIEW_DISTANCE = 200;
+export const MIN_ZOOM_SCALE_MULTIPLIER = 0.008;
+export const MAX_ZOOM_SCALE_MULTIPLIER = 1.25;
+
+/**
+ * Compute a camera-distance-compensated world scale multiplier so aircraft and ships
+ * maintain a consistent, comfortable on-screen size across zoom levels instead of
+ * blowing up proportionally when zooming in close to the Earth surface.
+ */
+export function computeZoomCompensatedScale(
+  distanceToCamera: number,
+  referenceDistance = REFERENCE_ENTITY_VIEW_DISTANCE,
+): number {
+  if (!Number.isFinite(distanceToCamera) || distanceToCamera <= 0 || referenceDistance <= 0) {
+    return 1.0;
+  }
+  const ratio = distanceToCamera / referenceDistance;
+  const compensated = Math.pow(ratio, 0.92);
+  return Math.max(MIN_ZOOM_SCALE_MULTIPLIER, Math.min(MAX_ZOOM_SCALE_MULTIPLIER, compensated));
+}
 
 function interpolateHeadingDeg(fromDeg: number, toDeg: number, alpha: number): number {
   const delta = ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
@@ -90,6 +110,8 @@ export class DynamicEntityLayer {
   private totalCount = 0;
   private selectedEntityId: number | null = null;
   private lastAlpha = 1;
+  private lastCameraPos = new THREE.Vector3();
+  private hasLastCameraPos = false;
   private disposed = false;
 
   // Scratch objects reused every frame to avoid GC churn across 5,000+ instances
@@ -121,6 +143,7 @@ export class DynamicEntityLayer {
       color: 0xffffff,
       side: THREE.DoubleSide,
       toneMapped: false,
+      vertexColors: this.geometry.hasAttribute('color'),
     });
 
     this.mesh = this.createInstancedMesh(this.capacity);
@@ -242,7 +265,7 @@ export class DynamicEntityLayer {
     this.totalCount = count;
 
     // Render immediately at start of new buffer interval (or alpha=1 if first snapshot)
-    this.update(nextSnapshot.receiveTimeMs);
+    this.update(nextSnapshot.receiveTimeMs, this.hasLastCameraPos ? this.lastCameraPos : null);
   }
 
   public setEntityLabels(entries: readonly EntityIndexEntry[]): void {
@@ -255,7 +278,10 @@ export class DynamicEntityLayer {
       });
     }
     if (this.filterPredicate && this.currSnapshot) {
-      this.update(this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs);
+      this.update(
+        this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs,
+        this.hasLastCameraPos ? this.lastCameraPos : null,
+      );
     }
   }
 
@@ -273,7 +299,10 @@ export class DynamicEntityLayer {
     if (this.disposed) return 0;
     this.filterPredicate = predicate;
     if (this.currSnapshot) {
-      this.update(this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs);
+      this.update(
+        this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs,
+        this.hasLastCameraPos ? this.lastCameraPos : null,
+      );
     }
     return this.activeCount;
   }
@@ -281,9 +310,25 @@ export class DynamicEntityLayer {
   /**
    * Compute buffered interpolation progress alpha = clamp((tRender - t1) / (t1 - t0), 0, 1),
    * update all InstancedMesh matrices via spherical SLERP + tangent/heading orientation.
+   * When `cameraPos` is supplied, applies distance-compensated scaling so icons stay crisp
+   * and screen-size-consistent when zooming in or out.
    */
-  public update(renderTimeMs: number): void {
+  public update(renderTimeMs: number, cameraPos?: THREE.Vector3 | null): void {
     if (this.disposed) return;
+
+    const useCameraScale =
+      cameraPos !== null &&
+      cameraPos !== undefined &&
+      Number.isFinite(cameraPos.x) &&
+      Number.isFinite(cameraPos.y) &&
+      Number.isFinite(cameraPos.z);
+    if (useCameraScale) {
+      this.lastCameraPos.copy(cameraPos);
+      this.hasLastCameraPos = true;
+    }
+    const camX = useCameraScale ? cameraPos.x : 0;
+    const camY = useCameraScale ? cameraPos.y : 0;
+    const camZ = useCameraScale ? cameraPos.z : 0;
 
     const curr = this.currSnapshot;
     if (!curr || curr.count === 0) {
@@ -448,7 +493,11 @@ export class DynamicEntityLayer {
       this.tmpQuat.setFromRotationMatrix(this.tmpBasis);
 
       const isSelected = this.selectedEntityId !== null && entityId === this.selectedEntityId;
-      const scale = isSelected ? this.config.selectedScale : this.config.baseScale;
+      const baseScale = isSelected ? this.config.selectedScale : this.config.baseScale;
+      const zoomMultiplier = useCameraScale
+        ? computeZoomCompensatedScale(Math.hypot(px - camX, py - camY, pz - camZ))
+        : 1.0;
+      const scale = baseScale * zoomMultiplier;
       this.tmpPos.set(px, py, pz);
       this.tmpScale.set(scale, scale, scale);
       this.tmpMatrix.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
@@ -592,7 +641,10 @@ export class DynamicEntityLayer {
     if (this.selectedEntityId === entityId) return;
     this.selectedEntityId = entityId;
     if (this.currSnapshot) {
-      this.update(this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs);
+      this.update(
+        this.currSnapshot.receiveTimeMs + this.lastAlpha * this.interpolationIntervalMs,
+        this.hasLastCameraPos ? this.lastCameraPos : null,
+      );
     }
   }
 
@@ -626,14 +678,22 @@ export class DynamicEntityLayer {
     return this.currSnapshot?.records ?? [];
   }
 
+  public isEntityVisible(entityId: number): boolean {
+    const snapIdx = this.currSnapshot?.idToIndex.get(entityId);
+    if (snapIdx === undefined || snapIdx >= this.totalCount) return false;
+    const slot = this.snapshotIndexToVisibleSlot[snapIdx];
+    return slot !== undefined && slot >= 0 && slot < this.activeCount;
+  }
+
   /**
    * Build live Spatial Radar inputs using current interpolated surface coordinates.
    */
-  public getRadarInputs(): DynamicRadarInput[] {
+  public getRadarInputs(onlyVisible = false): DynamicRadarInput[] {
     if (!this.currSnapshot) return [];
     const out: DynamicRadarInput[] = [];
-    const count = this.currSnapshot.count;
-    for (let i = 0; i < count; i++) {
+    const count = onlyVisible ? this.activeCount : this.currSnapshot.count;
+    for (let idx = 0; idx < count; idx++) {
+      const i = onlyVisible ? this.visibleSlotToSnapshotIndex[idx]! : idx;
       const rec = this.currSnapshot.records[i]!;
       const off = i * 3;
       const x = this.renderedPositions[off]!;

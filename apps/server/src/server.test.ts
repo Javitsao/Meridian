@@ -13,7 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EntityCache } from './cache/entityCache.js';
 import type { FetchLike } from './collectors/types.js';
-import { loadConfig } from './config.js';
+import { inspectEnvConfig, loadConfig } from './config.js';
 import { ReplayManager } from './replay/replayManager.js';
 import { buildServer } from './server.js';
 
@@ -57,9 +57,10 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(typeof tleRes.headers['x-meridian-updated-at']).toBe('string');
     expect(tleRes.body).toContain('25544');
 
-    // Earthquakes endpoint returns fallback events offline
+    // Earthquakes endpoint returns fallback events offline with short Cache-Control
     const eqRes = await app.inject({ method: 'GET', url: '/api/earthquakes' });
     expect(eqRes.statusCode).toBe(200);
+    expect(eqRes.headers['cache-control']).toBe('public, max-age=60');
     const eqBody = eqRes.json<EarthquakesResponse>();
     expect(eqBody.source).toBe('fallback');
     expect(typeof eqBody.updatedAt).toBe('string');
@@ -277,7 +278,7 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(shipFrame.entities).toHaveLength(1);
     expect(shipFrame.entities[0]!.entityId).toBe(987_654_321);
 
-    // Toggle replay mode -> live -> replay via POST /api/replay/mode and confirm recording flag + live WS update
+    // Toggle replay mode -> live -> replay via POST /api/replay/mode and confirm recording/upstreamEnabled flags
     const toLiveRes = await app.inject({
       method: 'POST',
       url: '/api/replay/mode',
@@ -286,7 +287,9 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(toLiveRes.statusCode).toBe(200);
     expect(toLiveRes.json<ReplayStatusResponse>()).toMatchObject({
       mode: 'live',
-      recording: true,
+      serverMode: 'live',
+      upstreamEnabled: false,
+      recording: false,
     });
 
     const backToReplayRes = await app.inject({
@@ -297,6 +300,8 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(backToReplayRes.statusCode).toBe(200);
     expect(backToReplayRes.json<ReplayStatusResponse>()).toMatchObject({
       mode: 'replay',
+      serverMode: 'replay',
+      upstreamEnabled: false,
       recording: false,
     });
 
@@ -618,7 +623,8 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(toLive.json<ReplayStatusResponse>()).toMatchObject({
       mode: 'live',
       serverMode: 'live',
-      recording: true,
+      upstreamEnabled: false,
+      recording: false,
     });
 
     // In offline 'live' mode with zero updates, /api/entities/index omits fake X-Meridian-Updated-At
@@ -635,7 +641,9 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
     expect(backToHybrid.json<ReplayStatusResponse>()).toMatchObject({
       mode: 'replay',
       serverMode: 'hybrid',
-      recording: true,
+      streamSource: 'replay',
+      upstreamEnabled: false,
+      recording: false,
     });
     expect(
       (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>().mode,
@@ -664,5 +672,949 @@ describe('Meridian server REST endpoints, TTL eviction & binary WebSocket (AC-03
       payload: JSON.stringify({ mode: 'replay' }),
     });
     expect(allowedCustom.statusCode).toBe(200);
+  });
+
+  it('dynamically activates upstream collectors when POST /api/replay/mode receives enableUpstream: true and validates invalid boolean flag', async () => {
+    const fetchMock = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('celestrak')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            'ISS (ZARYA)\n1 25544U 98067A   26360.00000000  .00001200  00000-0  10000-4 0  9995\n2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.49815350000018\n',
+          json: async () => ({}),
+        };
+      }
+      if (url.includes('earthquake.usgs.gov')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            features: [
+              {
+                id: 'live-eq-1',
+                geometry: { coordinates: [121.6, 24.0, 15] },
+                properties: { mag: 5.2, place: 'Hualien', time: 1_766_700_000_000 },
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes('ais.openwaters.io')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [121.74, 25.15] },
+                properties: { mmsi: 416004579, name: 'EVER FORWARD', flag: 'TW', kind: 'vessel', type: 70, sog: 12 },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({
+          states: [['899001', 'EVA101  ', 'Taiwan', 0, 1_766_700_000, 121.5, 25.0, 10500, false, 240, 45]],
+        }),
+      };
+    });
+
+    // Starts in offline replay mode -> zero upstream calls on boot
+    let nowMs = 1_766_700_000_000;
+    app = await buildServer({
+      config: {
+        mode: 'replay',
+        celestrakMinIntervalMs: 1000,
+        usgsMinIntervalMs: 1000,
+        openSkyMinIntervalMs: 1000,
+        openWatersMinIntervalMs: 1000,
+      },
+      autoStartLoops: false,
+      fetchFn: fetchMock,
+      now: () => nowMs,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Non-boolean enableUpstream rejected cleanly with 400
+    const badFlagRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid', enableUpstream: 'yes' },
+    });
+    expect(badFlagRes.statusCode).toBe(400);
+
+    // Switching to hybrid with enableUpstream: true triggers live CelesTrak, USGS, OpenSky & Open Waters fetches
+    const liveSwitchRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid', enableUpstream: true },
+    });
+    expect(liveSwitchRes.statusCode).toBe(200);
+    expect(liveSwitchRes.json<ReplayStatusResponse>()).toMatchObject({
+      serverMode: 'hybrid',
+      recording: true,
+    });
+
+    // Allow microtasks for non-blocking refresh promises to settle
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    const eqRes = await app.inject({ method: 'GET', url: '/api/earthquakes' });
+    expect(eqRes.json<EarthquakesResponse>().source).toBe('live');
+    expect(eqRes.json<EarthquakesResponse>().events[0]!.id).toBe('live-eq-1');
+
+    // Explicitly passing enableUpstream: false in hybrid mode stops further upstream fetches even after minIntervalMs elapses
+    const disableUpstreamRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid', enableUpstream: false },
+    });
+    expect(disableUpstreamRes.statusCode).toBe(200);
+    expect(disableUpstreamRes.json<ReplayStatusResponse>().serverMode).toBe('hybrid');
+
+    nowMs += 60_000;
+    await app.inject({ method: 'GET', url: '/api/satellites/tle' });
+    await app.inject({ method: 'GET', url: '/api/earthquakes' });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // Re-enabling then switching back to replay disables upstream cleanly as well
+    await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid', enableUpstream: true },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const callsAfterReenable = fetchMock.mock.calls.length;
+    expect(callsAfterReenable).toBeGreaterThan(4);
+
+    const replaySwitchRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'replay' },
+    });
+    expect(replaySwitchRes.statusCode).toBe(200);
+    expect(replaySwitchRes.json<ReplayStatusResponse>()).toMatchObject({
+      serverMode: 'replay',
+      upstreamEnabled: false,
+      recording: false,
+    });
+
+    // Switching back to replay restores bundled offline fixtures (does not leak live counts)
+    const restoredHealth = (await app.inject({ method: 'GET', url: '/api/health' })).json<HealthResponse>();
+    expect(restoredHealth.mode).toBe('replay');
+    expect(restoredHealth.upstreamEnabled).toBe(false);
+    expect(restoredHealth.counts.satellites).toBeGreaterThanOrEqual(2500);
+
+    const restoredEq = (await app.inject({ method: 'GET', url: '/api/earthquakes' })).json<EarthquakesResponse>();
+    expect(restoredEq.source).toBe('fallback');
+    expect(restoredEq.events.length).toBeGreaterThanOrEqual(5);
+
+    nowMs += 60_000;
+    await app.inject({ method: 'GET', url: '/api/satellites/tle' });
+    await app.inject({ method: 'GET', url: '/api/earthquakes' });
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfterReenable);
+  });
+
+  it('enforces Round 1 UAT hardening: WS Origin allowlist (403 CSWSH), initial snapshot timestamp preservation, strict replay/mode schema, TLE ETag 304, and fatal MERIDIAN_MODE', async () => {
+    const badPort = inspectEnvConfig({ PORT: 'abc' });
+    expect(badPort.some((d) => d.envVar === 'PORT' && d.fatal)).toBe(true);
+
+    const overflowPort = inspectEnvConfig({ PORT: '99999' });
+    expect(overflowPort.some((d) => d.envVar === 'PORT' && d.fatal)).toBe(true);
+
+    const badMode = inspectEnvConfig({ MERIDIAN_MODE: 'bogus' });
+    expect(badMode.some((d) => d.envVar === 'MERIDIAN_MODE' && d.fatal)).toBe(true);
+
+    const warnings = inspectEnvConfig({
+      PORT: '3001',
+      MERIDIAN_MODE: 'replay',
+      OPENSKY_BBOX: '50,10,10,20',
+      FLIGHT_TTL_MS: '-100',
+      MERIDIAN_CORS_ORIGINS: 'not-a-url,https://valid.example.com',
+    });
+    expect(warnings.some((d) => d.fatal)).toBe(false);
+    expect(warnings.map((d) => d.envVar)).toEqual(
+      expect.arrayContaining(['OPENSKY_BBOX', 'FLIGHT_TTL_MS', 'MERIDIAN_CORS_ORIGINS']),
+    );
+    expect(loadConfig({ HOST: '[::1]' }).host).toBe('::1');
+
+    let nowMs = Date.UTC(2026, 11, 26, 6, 0, 0);
+    app = await buildServer({
+      config: { mode: 'replay', corsOrigins: ['https://allowed.example.com'] },
+      autoStartLoops: false,
+      now: () => nowMs,
+    });
+    await app.ready();
+
+    // 1. Unknown fields rejected with 400 on POST /api/replay/mode
+    const unknownKeyRes = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'replay', evilExtra: true },
+    });
+    expect(unknownKeyRes.statusCode).toBe(400);
+    expect(unknownKeyRes.json<{ message: string }>().message).toContain('Unknown field');
+
+    // 2. GET / exposes binaryProtocol & upstreamEnabled
+    const rootJson = (await app.inject({ method: 'GET', url: '/' })).json<{
+      upstreamEnabled: boolean;
+      binaryProtocol: { magic: string; headerBytes: number; recordBytes: number };
+    }>();
+    expect(rootJson.upstreamEnabled).toBe(false);
+    expect(rootJson.binaryProtocol).toMatchObject({
+      magic: '0x4D52',
+      headerBytes: 16,
+      recordBytes: 24,
+    });
+
+    // 3. GET /api/satellites/tle returns ETag + Cache-Control and honors If-None-Match -> 304
+    const tle1 = await app.inject({ method: 'GET', url: '/api/satellites/tle' });
+    expect(tle1.statusCode).toBe(200);
+    expect(tle1.headers['cache-control']).toContain('max-age');
+    const etag = String(tle1.headers.etag ?? '');
+    expect(etag.length).toBeGreaterThan(0);
+
+    const tle304 = await app.inject({
+      method: 'GET',
+      url: '/api/satellites/tle',
+      headers: { 'if-none-match': etag },
+    });
+    expect(tle304.statusCode).toBe(304);
+
+    const tleWildcard304 = await app.inject({
+      method: 'GET',
+      url: '/api/satellites/tle',
+      headers: { 'if-none-match': '*' },
+    });
+    expect(tleWildcard304.statusCode).toBe(304);
+
+    // 4. Disallowed Origin on /ws/telemetry is rejected with 403 before upgrade (CSWSH protection)
+    const wsEvilOrigin = await app.inject({
+      method: 'GET',
+      url: '/ws/telemetry',
+      headers: { origin: 'https://evil.example.com' },
+    });
+    expect(wsEvilOrigin.statusCode).toBe(403);
+
+    const wsNullOrigin = await app.inject({
+      method: 'GET',
+      url: '/ws/telemetry',
+      headers: { origin: 'null' },
+    });
+    expect(wsNullOrigin.statusCode).toBe(403);
+
+    // 5. Initial WS snapshot preserves original capture timestamp instead of stamping connect-time Date.now()
+    const initialCaptureMs = nowMs;
+    nowMs += 3_500;
+    const frames: TelemetryFrame[] = [];
+    let gotFlight!: () => void;
+    const flightReady = new Promise<void>((resolve) => {
+      gotFlight = resolve;
+    });
+    const ws = await app.injectWS('/ws/telemetry', { headers: { origin: 'https://allowed.example.com' } }, {
+      onInit(socket) {
+        socket.on('message', (data: unknown, isBinary: boolean) => {
+          if (!isBinary) return;
+          const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+          const decoded = decodeTelemetryFrame(buf);
+          frames.push(decoded);
+          if (decoded.layer === 'flights') gotFlight();
+        });
+      },
+    });
+    await flightReady;
+    const initialFlightFrame = frames.find((f) => f.layer === 'flights')!;
+    expect(initialFlightFrame.timestampMs).toBe(initialCaptureMs);
+    ws.close();
+  });
+
+  it('serves Open Waters AIS live vessels with zero API key and exposes /api/history/* & /api/earthquakes?at=... endpoints', async () => {
+    const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+    const histMs = Date.UTC(2024, 3, 3, 6, 0, 0);
+    const replayMgr = new ReplayManager({ initialMode: 'live', recording: true, now: () => nowMs });
+    replayMgr.recordFrame(
+      {
+        version: BINARY_PROTOCOL_VERSION,
+        layer: 'ships',
+        timestampMs: nowMs - 60_000,
+        entities: [
+          {
+            entityId: 416004579,
+            lat: 25.15,
+            lon: 121.74,
+            alt: 0,
+            heading: 180,
+            speed: 7.2,
+          },
+        ],
+      },
+      [
+        {
+          id: 416004579,
+          entityId: 416004579,
+          layer: 'ships',
+          callsign: 'BKSG',
+          name: 'EVER FORWARD',
+          originCountry: 'Taiwan',
+          category: 'Cargo',
+          lat: 25.15,
+          lon: 121.74,
+          alt: 0,
+          heading: 180,
+          speed: 7.2,
+          lastSeenMs: nowMs - 60_000,
+        },
+      ],
+    );
+
+    const mockFetch = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('ais.openwaters.io')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [121.74, 25.15] },
+                properties: {
+                  mmsi: 416004579,
+                  name: 'EVER FORWARD',
+                  callsign: 'BKSG',
+                  flag: 'TW',
+                  kind: 'vessel',
+                  type: 70,
+                  sog: 12.0,
+                  heading: 180,
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes('fdsnws/event/1/query')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            type: 'FeatureCollection',
+            features: [
+              {
+                id: 'us7000m9g4',
+                geometry: { type: 'Point', coordinates: [121.56, 23.81, 34.8] },
+                properties: { mag: 7.4, place: 'Hualien, Taiwan', time: histMs - 3_600_000 },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        text: async () => '',
+        json: async () => ({}),
+      };
+    });
+
+    app = await buildServer({
+      config: { mode: 'hybrid' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      replayManager: replayMgr,
+      fetchFn: mockFetch,
+      now: () => nowMs,
+    });
+
+    // 1. /api/history/status reports real recorded frame range
+    const histStatusRes = await app.inject({ method: 'GET', url: '/api/history/status' });
+    expect(histStatusRes.statusCode).toBe(200);
+    const histStatus = histStatusRes.json<{
+      hasRecordedHistory: boolean;
+      shipFrameCount: number;
+      earliestMs: number;
+    }>();
+    expect(histStatus.hasRecordedHistory).toBe(true);
+    expect(histStatus.shipFrameCount).toBe(1);
+    expect(histStatus.earliestMs).toBe(nowMs - 60_000);
+
+    // 2. /api/history/snapshot at recorded timestamp returns real recorded ship & no fake flight
+    const snapNearRes = await app.inject({
+      method: 'GET',
+      url: `/api/history/snapshot?at=${nowMs - 55_000}`,
+    });
+    expect(snapNearRes.statusCode).toBe(200);
+    const snapNear = snapNearRes.json<{
+      flights: { available: boolean; entities: unknown[] };
+      ships: { available: boolean; entities: Array<{ entityId: number }> };
+    }>();
+    expect(snapNear.flights.available).toBe(false);
+    expect(snapNear.flights.entities).toHaveLength(0);
+    expect(snapNear.ships.available).toBe(true);
+    expect(snapNear.ships.entities[0]!.entityId).toBe(416004579);
+
+    // 3. /api/history/snapshot at 2024-04-03 returns live historical USGS earthquake and honest empty flights/ships
+    const snapOldRes = await app.inject({
+      method: 'GET',
+      url: `/api/history/snapshot?at=${histMs}`,
+    });
+    expect(snapOldRes.statusCode).toBe(200);
+    const snapOld = snapOldRes.json<{
+      flights: { available: boolean };
+      ships: { available: boolean };
+      earthquakes: { source: string; events: Array<{ id: string; magnitude: number }> };
+    }>();
+    expect(snapOld.flights.available).toBe(false);
+    expect(snapOld.ships.available).toBe(false);
+    expect(snapOld.earthquakes.source).toBe('live');
+    expect(snapOld.earthquakes.events[0]!.id).toBe('us7000m9g4');
+
+    // 4. /api/earthquakes?at=... queries historical earthquakes directly and rejects invalid params with 400
+    const eqHistRes = await app.inject({ method: 'GET', url: `/api/earthquakes?at=${histMs}` });
+    expect(eqHistRes.statusCode).toBe(200);
+    expect(eqHistRes.json<{ events: Array<{ magnitude: number }> }>().events[0]!.magnitude).toBe(7.4);
+
+    expect((await app.inject({ method: 'GET', url: '/api/history/snapshot' })).statusCode).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/history/snapshot?at=not-a-date' })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/earthquakes?at=bogus' })).statusCode,
+    ).toBe(400);
+
+    // 5. /api/entities/ships/416004579 requires explicit ?includeHistory=true when absent from live cache
+    // (preserving strict AC-10 404 eviction contract while supporting historical inspection)
+    const histEntityRes = await app.inject({
+      method: 'GET',
+      url: '/api/entities/ships/416004579?includeHistory=true',
+    });
+    expect(histEntityRes.statusCode).toBe(200);
+    expect(histEntityRes.json<EntityMetadataResponse>().name).toBe('EVER FORWARD');
+
+    // AC-10 regression check: live entity recorded in replayManager MUST return 404 after TTL eviction on default route
+    let ttlNowMs = Date.UTC(2026, 11, 26, 14, 0, 0);
+    const liveCache = new EntityCache<EntityMetadata>({ ttlMs: 60_000, now: () => ttlNowMs });
+    const liveMeta: EntityMetadata = {
+      id: 0xabcdef,
+      entityId: 0xabcdef,
+      layer: 'flights',
+      callsign: 'CAL008',
+      originCountry: 'Taiwan',
+      category: 'Heavy',
+      lat: 25.033,
+      lon: 121.5654,
+      alt: 11_000,
+      heading: 60,
+      speed: 250,
+      lastSeenMs: ttlNowMs,
+    };
+    liveCache.upsert(0xabcdef, liveMeta, ttlNowMs);
+    const liveRecorder = new ReplayManager({ initialMode: 'live', recording: true, now: () => ttlNowMs });
+    liveRecorder.recordFrame(
+      {
+        version: BINARY_PROTOCOL_VERSION,
+        layer: 'flights',
+        timestampMs: ttlNowMs,
+        entities: [
+          {
+            entityId: 0xabcdef,
+            lat: 25.033,
+            lon: 121.5654,
+            alt: 11_000,
+            heading: 60,
+            speed: 250,
+          },
+        ],
+      },
+      [liveMeta],
+    );
+    const liveApp = await buildServer({
+      config: { mode: 'live' },
+      enableUpstream: false,
+      autoStartLoops: false,
+      flightCache: liveCache,
+      replayManager: liveRecorder,
+      now: () => ttlNowMs,
+    });
+    try {
+      expect((await liveApp.inject({ method: 'GET', url: `/api/entities/flights/${0xabcdef}` })).statusCode).toBe(200);
+      ttlNowMs += 60_000;
+      expect(liveCache.sweep(ttlNowMs)).toBe(1);
+      expect((await liveApp.inject({ method: 'GET', url: `/api/entities/flights/${0xabcdef}` })).statusCode).toBe(404);
+      expect(
+        (await liveApp.inject({ method: 'GET', url: `/api/entities/flights/${0xabcdef}?includeHistory=true` }))
+          .statusCode,
+      ).toBe(200);
+    } finally {
+      await liveApp.close();
+    }
+
+    // 6. /api/entities/:layer/:id/track returns chronological waypoints & rejects invalid layer/ID with 400
+    const trackRes = await app.inject({ method: 'GET', url: '/api/entities/ships/416004579/track' });
+    expect(trackRes.statusCode).toBe(200);
+    const trackBody = trackRes.json<{
+      layer: string;
+      entityId: number;
+      points: Array<{ lat: number; lon: number; timestampMs: number }>;
+    }>();
+    expect(trackBody.layer).toBe('ships');
+    expect(trackBody.entityId).toBe(416004579);
+    expect(trackBody.points.length).toBeGreaterThanOrEqual(1);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/entities/satellites/25544/track' })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/entities/flights/bad-id/track' })).statusCode,
+    ).toBe(400);
+
+    // 7. /api/cables/:id validates slug and returns fallback when upstream cable is unavailable
+    expect((await app.inject({ method: 'GET', url: '/api/cables/INVALID_SLUG!' })).statusCode).toBe(
+      400,
+    );
+    const cableFallback = await app.inject({ method: 'GET', url: '/api/cables/trans-pacific-express' });
+    expect(cableFallback.statusCode).toBe(200);
+    expect(cableFallback.json<{ id: string; available: boolean }>().available).toBe(false);
+  });
+
+  it('proxies and caches TeleGeography submarine cable detail metadata on GET /api/cables/:id', async () => {
+    const cableFetch = vi.fn<FetchLike>(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+      json: async () => ({
+        id: 'apg',
+        name: 'Asia Pacific Gateway (APG)',
+        length: '10,400 km',
+        owners: 'Chunghwa Telecom, NTT, Meta',
+        rfs: '2016 October',
+        is_planned: false,
+        landing_points: [
+          { id: 'toucheng-taiwan', name: 'Toucheng, Taiwan', country: 'Taiwan' },
+          { id: 'shina-japan', name: 'Shima, Japan', country: 'Japan' },
+        ],
+      }),
+    }));
+
+    app = await buildServer({
+      config: { mode: 'hybrid' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      fetchFn: cableFetch,
+    });
+
+    const first = await app.inject({ method: 'GET', url: '/api/cables/apg' });
+    expect(first.statusCode).toBe(200);
+    const body1 = first.json<{
+      available: boolean;
+      name: string;
+      lengthLabel: string;
+      owners: string;
+      landingPoints: Array<{ name: string; country: string }>;
+    }>();
+    expect(body1.available).toBe(true);
+    expect(body1.name).toBe('Asia Pacific Gateway (APG)');
+    expect(body1.lengthLabel).toBe('10,400 km');
+    expect(body1.landingPoints).toHaveLength(2);
+    expect(cableFetch).toHaveBeenCalledTimes(1);
+
+    // Second request hits in-memory cache without re-querying TeleGeography
+    const second = await app.inject({ method: 'GET', url: '/api/cables/apg' });
+    expect(second.statusCode).toBe(200);
+    expect(second.headers['x-meridian-source']).toBe('cache');
+    expect(second.headers['cache-control']).toContain('max-age=3600');
+    expect(cableFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces UAT hardening: duplicate/invalid query params, strict calendar dates, negative cable cache, consistent hybrid mode & idempotency, and gzip/br compression', async () => {
+    const { gunzipSync } = await import('node:zlib');
+    const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+    const liveFlights = new EntityCache<EntityMetadata>({ ttlMs: 60_000, now: () => nowMs });
+    const replayMgr = new ReplayManager({ initialMode: 'live', recording: true, now: () => nowMs });
+
+    // Populate 120 flights to exceed 2 KiB compression threshold on /api/history/snapshot
+    const entities = Array.from({ length: 120 }, (_, i) => ({
+      entityId: 0x899000 + i,
+      lat: 25.033 + i * 0.01,
+      lon: 121.565 + i * 0.01,
+      alt: 10_500 + i * 10,
+      heading: 45,
+      speed: 240,
+    }));
+    const metas: EntityMetadata[] = entities.map((e, i) => ({
+      id: e.entityId,
+      entityId: e.entityId,
+      layer: 'flights',
+      callsign: `EVA${100 + i}`,
+      originCountry: 'Taiwan',
+      category: 'Heavy',
+      lat: e.lat,
+      lon: e.lon,
+      alt: e.alt,
+      heading: e.heading,
+      speed: e.speed,
+      lastSeenMs: nowMs,
+    }));
+    liveFlights.upsert(metas[0]!.entityId, metas[0]!, nowMs);
+    replayMgr.recordFrame(
+      { version: BINARY_PROTOCOL_VERSION, layer: 'flights', timestampMs: nowMs - 30_000, entities },
+      metas,
+    );
+
+    const mockFetch = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('submarinecablemap.com')) {
+        return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ type: 'FeatureCollection', features: [] }),
+      };
+    });
+
+    app = await buildServer({
+      config: { mode: 'hybrid' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      flightCache: liveFlights,
+      replayManager: replayMgr,
+      fetchFn: mockFetch,
+      now: () => nowMs,
+    });
+
+    // 1. Duplicate or invalid ?includeHistory returns 400 (never 500 TypeError)
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/entities/flights/${0x899000}?includeHistory=true&includeHistory=false`,
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/entities/flights/${0x899000}?includeHistory=invalid`,
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // 2. Consistent hybrid/live status + idempotent POST /api/replay/mode does not inflate frameCount
+    const status1 = (await app.inject({ method: 'GET', url: '/api/replay/status' })).json<ReplayStatusResponse>();
+    expect(status1).toMatchObject({
+      mode: 'live',
+      serverMode: 'hybrid',
+      streamSource: 'live',
+      upstreamEnabled: true,
+      recording: true,
+    });
+    const noopPost = await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'hybrid', enableUpstream: true },
+    });
+    expect(noopPost.statusCode).toBe(200);
+    const noopBody = noopPost.json<ReplayStatusResponse>();
+    expect(noopBody.mode).toBe('live');
+    expect(noopBody.frameCount).toBe(status1.frameCount);
+
+    // 3. Negative caching on unknown cable slugs & strict lowercase hyphen validation
+    expect((await app.inject({ method: 'GET', url: '/api/cables/trailing-dash-' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/cables/double--dash' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/cables/UPPER' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/cables/Test-Cable' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/api/earthquakes?at=1700000000000.5' })).statusCode).toBe(400);
+    const neg1 = await app.inject({ method: 'GET', url: '/api/cables/does-not-exist-uat' });
+    expect(neg1.statusCode).toBe(200);
+    expect(neg1.json<{ available: boolean }>().available).toBe(false);
+    const cableCallsAfterFirst = mockFetch.mock.calls.filter(([u]) => u.includes('submarinecablemap')).length;
+    expect(cableCallsAfterFirst).toBe(1);
+    const neg2 = await app.inject({ method: 'GET', url: '/api/cables/does-not-exist-uat' });
+    expect(neg2.statusCode).toBe(200);
+    expect(neg2.headers['x-meridian-source']).toBe('cache');
+    expect(neg2.headers['cache-control']).toContain('max-age=300');
+    expect(mockFetch.mock.calls.filter(([u]) => u.includes('submarinecablemap')).length).toBe(1);
+
+    // 4. Strict windowHours without at, nonexistent calendar dates, future timestamps, empty params -> 400
+    expect((await app.inject({ method: 'GET', url: '/api/earthquakes?windowHours=0' })).statusCode).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/earthquakes?windowHours=1&windowHours=2' })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/history/snapshot?at=2026-02-29T00:00:00Z' })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: '/api/history/snapshot?at=2026-02-30T00:00:00Z' })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: `/api/history/snapshot?at=${nowMs + 48 * 3600 * 1000}` })).statusCode,
+    ).toBe(400);
+    expect(
+      (await app.inject({ method: 'GET', url: `/api/history/snapshot?at=${nowMs - 30_000}&maxDriftMs=` })).statusCode,
+    ).toBe(400);
+
+    // 5. Gzip compression + optional includeIndex=false shrink /api/history/snapshot dramatically
+    const rawSnap = await app.inject({
+      method: 'GET',
+      url: `/api/history/snapshot?at=${nowMs - 30_000}`,
+    });
+    expect(rawSnap.statusCode).toBe(200);
+    expect(rawSnap.headers.vary).toContain('Accept-Encoding');
+
+    const gzipSnap = await app.inject({
+      method: 'GET',
+      url: `/api/history/snapshot?at=${nowMs - 30_000}`,
+      headers: { 'accept-encoding': 'gzip' },
+    });
+    expect(gzipSnap.statusCode).toBe(200);
+    expect(gzipSnap.headers['content-encoding']).toBe('gzip');
+    expect(gzipSnap.rawPayload.byteLength).toBeLessThan(rawSnap.rawPayload.byteLength * 0.4);
+    const decodedSnap = JSON.parse(gunzipSync(gzipSnap.rawPayload).toString('utf8')) as {
+      flights: { entities: unknown[]; index: unknown[] };
+    };
+    expect(decodedSnap.flights.entities).toHaveLength(120);
+    expect(decodedSnap.flights.index).toHaveLength(120);
+
+    const noIndexSnap = await app.inject({
+      method: 'GET',
+      url: `/api/history/snapshot?at=${nowMs - 30_000}&includeIndex=false`,
+    });
+    expect(noIndexSnap.statusCode).toBe(200);
+    expect(noIndexSnap.json<{ flights: { index: unknown[] } }>().flights.index).toHaveLength(0);
+
+    // 6. Bundled replay track emits ONLY elapsed frames up to current cursor (no future loop jump) & includes X-Meridian-Source
+    await app.inject({
+      method: 'POST',
+      url: '/api/replay/mode',
+      payload: { mode: 'replay' },
+    });
+    const replayMetaRes = await app.inject({
+      method: 'GET',
+      url: `/api/entities/flights/${0x899001}`,
+    });
+    const replayMeta = replayMetaRes.json<{ lat: number; lon: number; alt: number; lastSeenMs: number }>();
+    const replayTrackRes = await app.inject({
+      method: 'GET',
+      url: `/api/entities/flights/${0x899001}/track`,
+    });
+    expect(replayTrackRes.statusCode).toBe(200);
+    expect(replayTrackRes.headers['x-meridian-source']).toBe('replay');
+    const replayTrack = replayTrackRes.json<{
+      source: string;
+      points: Array<{ timestampMs: number; lat: number; lon: number; alt: number }>;
+    }>();
+    expect(replayTrack.source).toBe('replay');
+    expect(replayTrack.points.length).toBeGreaterThanOrEqual(1);
+    const lastPt = replayTrack.points[replayTrack.points.length - 1]!;
+    expect(Math.abs(lastPt.timestampMs - replayMeta.lastSeenMs)).toBeLessThanOrEqual(1_000);
+    expect(Math.abs(lastPt.lat - replayMeta.lat)).toBeLessThan(0.01);
+    expect(Math.abs(lastPt.alt - replayMeta.alt)).toBeLessThan(1);
+  });
+
+  it('enriches flight metadata with offline ICAO airline/model & on-demand ADSBDB lookup without extending EntityCache TTL (AC-10)', async () => {
+    let nowMs = 1_766_700_000_000;
+    const flightCache = new EntityCache<EntityMetadata>({
+      ttlMs: 60_000,
+      now: () => nowMs,
+    });
+    flightCache.upsert(
+      0x8990e6,
+      {
+        id: 0x8990e6,
+        entityId: 0x8990e6,
+        layer: 'flights',
+        callsign: 'EVA198',
+        originCountry: 'Taiwan',
+        category: 'Heavy',
+        lat: 25.08,
+        lon: 121.23,
+        alt: 10_668,
+        heading: 55,
+        speed: 250,
+        lastSeenMs: nowMs,
+      },
+      nowMs,
+    );
+
+    const adsbdbFetch = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('adsbdb.com')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            response: {
+              aircraft: {
+                type: '777 35EER',
+                icao_type: 'B77W',
+                manufacturer: 'Boeing',
+                registration: 'B-16725',
+                registered_owner: 'EVA Air',
+                registered_owner_operator_flag_code: 'EVA',
+              },
+              flightroute: {
+                callsign_iata: 'BR198',
+                airline: { name: 'EVA Air', icao: 'EVA', iata: 'BR' },
+                origin: {
+                  iata_code: 'TPE',
+                  icao_code: 'RCTP',
+                  municipality: 'Taipei',
+                  latitude: 25.0777,
+                  longitude: 121.2328,
+                },
+                destination: {
+                  iata_code: 'NRT',
+                  icao_code: 'RJAA',
+                  municipality: 'Tokyo',
+                  latitude: 35.7647,
+                  longitude: 140.3864,
+                },
+              },
+            },
+          }),
+        };
+      }
+      if (url.includes('airlabs.co')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            response: {
+              flight_icao: 'EVA198',
+              status: 'en-route',
+              dep_terminal: '2',
+              dep_gate: 'C8',
+              dep_time_utc: '2025-12-25 17:00',
+              dep_actual_utc: '2025-12-25 17:12',
+              dep_delayed: 12,
+              arr_terminal: '1',
+              arr_gate: '45',
+              arr_time_utc: '2025-12-25 19:50',
+              arr_estimated_utc: '2025-12-25 20:02',
+              arr_delayed: 12,
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+    });
+
+    app = await buildServer({
+      config: { mode: 'live', airlabsApiKey: 'test_airlabs_key' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      flightCache,
+      fetchFn: adsbdbFetch,
+      now: () => nowMs,
+    });
+
+    // First lookup triggers ADSBDB + optional AirLabs schedule enrichment
+    const res1 = await app.inject({ method: 'GET', url: `/api/entities/flights/${0x8990e6}` });
+    expect(res1.statusCode).toBe(200);
+    const meta1 = res1.json<EntityMetadataResponse>();
+    expect(meta1.airline).toBe('EVA Air');
+    expect(meta1.airlineIcao).toBe('EVA');
+    expect(meta1.flightNumber).toBe('BR198');
+    expect(meta1.aircraftType).toBe('B77W');
+    expect(meta1.aircraftModel).toBe('Boeing 777-35EER');
+    expect(meta1.registration).toBe('B-16725');
+    expect(meta1.routeOrigin?.iata).toBe('TPE');
+    expect(meta1.routeOrigin?.terminal).toBe('2');
+    expect(meta1.routeOrigin?.gate).toBe('C8');
+    expect(meta1.routeDestination?.iata).toBe('NRT');
+    expect(meta1.flightSchedule?.source).toBe('airlabs');
+    expect(meta1.flightSchedule?.arrivalDelayMin).toBe(12);
+    expect(meta1.flightSchedule?.totalDistanceKm).toBeGreaterThan(2000);
+    expect(adsbdbFetch).toHaveBeenCalledTimes(2);
+
+    // Repeat lookup at +30s hits enricher positive caches (0 new upstream fetches) and MUST NOT refresh EntityCache TTL
+    nowMs += 30_000;
+    const res2 = await app.inject({ method: 'GET', url: `/api/entities/flights/${0x8990e6}` });
+    expect(res2.statusCode).toBe(200);
+    expect(res2.json<EntityMetadataResponse>().registration).toBe('B-16725');
+    expect(adsbdbFetch).toHaveBeenCalledTimes(2);
+
+    // Advancing another 30s (total 60s since initial upsert) MUST still evict flight from cache (AC-10)
+    nowMs += 30_000;
+    expect(flightCache.sweep(nowMs)).toBe(1);
+    const expiredRes = await app.inject({ method: 'GET', url: `/api/entities/flights/${0x8990e6}` });
+    expect(expiredRes.statusCode).toBe(404);
+  });
+
+  it('serves GET /api/geo/timezone offline with zero network calls and resolves/caches IP timezone when upstream is enabled', async () => {
+    const geoFetch = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('get.geojs.io')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            timezone: 'Asia/Taipei',
+            city: 'Taipei',
+            country: 'Taiwan',
+            country_code: 'TW',
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+    });
+
+    // Offline replay mode: 0 upstream calls, 200 fallback
+    app = await buildServer({
+      config: { mode: 'replay' },
+      enableUpstream: false,
+      autoStartLoops: false,
+      fetchFn: geoFetch,
+    });
+    const offlineRes = await app.inject({ method: 'GET', url: '/api/geo/timezone' });
+    expect(offlineRes.statusCode).toBe(200);
+    expect(offlineRes.headers['x-meridian-source']).toBe('fallback');
+    expect(offlineRes.json<{ source: string; timeZone: string | null }>()).toEqual({
+      source: 'fallback',
+      timeZone: null,
+    });
+    expect(geoFetch).not.toHaveBeenCalled();
+
+    const postRes = await app.inject({ method: 'POST', url: '/api/geo/timezone' });
+    expect(postRes.statusCode).toBe(405);
+    expect(postRes.headers.allow).toBe('GET');
+
+    await app.close();
+
+    // Live mode with upstream enabled: resolves via GeoJS & caches second request
+    app = await buildServer({
+      config: { mode: 'live' },
+      enableUpstream: true,
+      autoStartLoops: false,
+      fetchFn: geoFetch,
+    });
+    const liveRes1 = await app.inject({ method: 'GET', url: '/api/geo/timezone' });
+    expect(liveRes1.statusCode).toBe(200);
+    expect(liveRes1.headers['x-meridian-source']).toBe('live');
+    expect(liveRes1.json<{ source: string; timeZone: string; city: string }>()).toMatchObject({
+      source: 'ip',
+      timeZone: 'Asia/Taipei',
+      city: 'Taipei',
+    });
+    expect(geoFetch).toHaveBeenCalledTimes(1);
+
+    const liveRes2 = await app.inject({ method: 'GET', url: '/api/geo/timezone' });
+    expect(liveRes2.statusCode).toBe(200);
+    expect(liveRes2.headers['x-meridian-source']).toBe('cache');
+    expect(liveRes2.json<{ source: string; timeZone: string }>().source).toBe('cache');
+    expect(geoFetch).toHaveBeenCalledTimes(1);
   });
 });

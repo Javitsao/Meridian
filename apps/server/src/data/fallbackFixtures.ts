@@ -2,12 +2,15 @@ import {
   BINARY_PROTOCOL_VERSION,
   EARTH_RADIUS_KM,
   degToRad,
+  lookupAircraftModelByIcao,
+  lookupAirlineByCallsign,
   normalizeDegrees360,
   normalizeLongitudeDeg,
   radToDeg,
   type BinaryEntityRecord,
   type EarthquakeEvent,
   type EntityMetadata,
+  type FlightAirportInfo,
   type TelemetryFrame,
 } from '@meridian/shared';
 
@@ -162,21 +165,143 @@ interface CorridorDef {
   spreadLon: number;
   originCountry: string;
   callsignPrefix: string;
+  routeOrigin?: FlightAirportInfo;
+  routeDestination?: FlightAirportInfo;
 }
 
 const FLIGHT_CORRIDORS: readonly CorridorDef[] = [
-  { lat: 25.08, lon: 121.23, heading: 52, spreadLat: 8, spreadLon: 12, originCountry: 'Taiwan', callsignPrefix: 'EVA' },
-  { lat: 35.55, lon: 139.78, heading: 68, spreadLat: 10, spreadLon: 18, originCountry: 'Japan', callsignPrefix: 'ANA' },
-  { lat: 38.0, lon: 179.4, heading: 82, spreadLat: 6, spreadLon: 1.5, originCountry: 'United States', callsignPrefix: 'UAL' },
-  { lat: 51.47, lon: -0.45, heading: 285, spreadLat: 10, spreadLon: 16, originCountry: 'United Kingdom', callsignPrefix: 'BAW' },
-  { lat: 50.03, lon: 8.57, heading: 125, spreadLat: 10, spreadLon: 14, originCountry: 'Germany', callsignPrefix: 'DLH' },
-  { lat: 40.64, lon: -73.78, heading: 62, spreadLat: 12, spreadLon: 20, originCountry: 'United States', callsignPrefix: 'DAL' },
-  { lat: 33.94, lon: -118.4, heading: 292, spreadLat: 10, spreadLon: 16, originCountry: 'United States', callsignPrefix: 'AAL' },
-  { lat: 1.36, lon: 103.99, heading: 155, spreadLat: 10, spreadLon: 14, originCountry: 'Singapore', callsignPrefix: 'SIA' },
-  { lat: 25.25, lon: 55.36, heading: 305, spreadLat: 12, spreadLon: 16, originCountry: 'United Arab Emirates', callsignPrefix: 'UAE' },
-  { lat: -33.94, lon: 151.18, heading: 330, spreadLat: 10, spreadLon: 14, originCountry: 'Australia', callsignPrefix: 'QFA' },
-  { lat: -23.43, lon: -46.47, heading: 35, spreadLat: 12, spreadLon: 14, originCountry: 'Brazil', callsignPrefix: 'LAN' },
-  { lat: 37.46, lon: 126.44, heading: 240, spreadLat: 8, spreadLon: 10, originCountry: 'South Korea', callsignPrefix: 'KAL' },
+  {
+    lat: 25.08,
+    lon: 121.23,
+    heading: 52,
+    spreadLat: 8,
+    spreadLon: 12,
+    originCountry: 'Taiwan',
+    callsignPrefix: 'EVA',
+    routeOrigin: { iata: 'TPE', icao: 'RCTP', city: 'Taipei', lat: 25.0777, lon: 121.2328 },
+    routeDestination: { iata: 'NRT', icao: 'RJAA', city: 'Tokyo', lat: 35.7647, lon: 140.3864 },
+  },
+  {
+    lat: 35.55,
+    lon: 139.78,
+    heading: 68,
+    spreadLat: 10,
+    spreadLon: 18,
+    originCountry: 'Japan',
+    callsignPrefix: 'ANA',
+    routeOrigin: { iata: 'HND', icao: 'RJTT', city: 'Tokyo', lat: 35.5523, lon: 139.7797 },
+    routeDestination: { iata: 'SFO', icao: 'KSFO', city: 'San Francisco', lat: 37.6188, lon: -122.3754 },
+  },
+  {
+    lat: 38.0,
+    lon: 179.4,
+    heading: 82,
+    spreadLat: 6,
+    spreadLon: 1.5,
+    originCountry: 'United States',
+    callsignPrefix: 'UAL',
+    routeOrigin: { iata: 'NRT', icao: 'RJAA', city: 'Tokyo', lat: 35.7647, lon: 140.3864 },
+    routeDestination: { iata: 'SFO', icao: 'KSFO', city: 'San Francisco', lat: 37.6188, lon: -122.3754 },
+  },
+  {
+    lat: 51.47,
+    lon: -0.45,
+    heading: 285,
+    spreadLat: 10,
+    spreadLon: 16,
+    originCountry: 'United Kingdom',
+    callsignPrefix: 'BAW',
+    routeOrigin: { iata: 'LHR', icao: 'EGLL', city: 'London', lat: 51.4706, lon: -0.4619 },
+    routeDestination: { iata: 'JFK', icao: 'KJFK', city: 'New York', lat: 40.6398, lon: -73.7789 },
+  },
+  {
+    lat: 50.03,
+    lon: 8.57,
+    heading: 125,
+    spreadLat: 10,
+    spreadLon: 14,
+    originCountry: 'Germany',
+    callsignPrefix: 'DLH',
+    routeOrigin: { iata: 'FRA', icao: 'EDDF', city: 'Frankfurt', lat: 50.0333, lon: 8.5706 },
+    routeDestination: { iata: 'DXB', icao: 'OMDB', city: 'Dubai', lat: 25.2528, lon: 55.3644 },
+  },
+  {
+    lat: 40.64,
+    lon: -73.78,
+    heading: 62,
+    spreadLat: 12,
+    spreadLon: 20,
+    originCountry: 'United States',
+    callsignPrefix: 'DAL',
+    routeOrigin: { iata: 'JFK', icao: 'KJFK', city: 'New York', lat: 40.6398, lon: -73.7789 },
+    routeDestination: { iata: 'LHR', icao: 'EGLL', city: 'London', lat: 51.4706, lon: -0.4619 },
+  },
+  {
+    lat: 33.94,
+    lon: -118.4,
+    heading: 292,
+    spreadLat: 10,
+    spreadLon: 16,
+    originCountry: 'United States',
+    callsignPrefix: 'AAL',
+    routeOrigin: { iata: 'LAX', icao: 'KLAX', city: 'Los Angeles', lat: 33.9425, lon: -118.4081 },
+    routeDestination: { iata: 'HND', icao: 'RJTT', city: 'Tokyo', lat: 35.5523, lon: 139.7797 },
+  },
+  {
+    lat: 1.36,
+    lon: 103.99,
+    heading: 155,
+    spreadLat: 10,
+    spreadLon: 14,
+    originCountry: 'Singapore',
+    callsignPrefix: 'SIA',
+    routeOrigin: { iata: 'SIN', icao: 'WSSS', city: 'Singapore', lat: 1.3502, lon: 103.9944 },
+    routeDestination: { iata: 'SYD', icao: 'YSSY', city: 'Sydney', lat: -33.9461, lon: 151.1772 },
+  },
+  {
+    lat: 25.25,
+    lon: 55.36,
+    heading: 305,
+    spreadLat: 12,
+    spreadLon: 16,
+    originCountry: 'United Arab Emirates',
+    callsignPrefix: 'UAE',
+    routeOrigin: { iata: 'DXB', icao: 'OMDB', city: 'Dubai', lat: 25.2528, lon: 55.3644 },
+    routeDestination: { iata: 'LHR', icao: 'EGLL', city: 'London', lat: 51.4706, lon: -0.4619 },
+  },
+  {
+    lat: -33.94,
+    lon: 151.18,
+    heading: 330,
+    spreadLat: 10,
+    spreadLon: 14,
+    originCountry: 'Australia',
+    callsignPrefix: 'QFA',
+    routeOrigin: { iata: 'SYD', icao: 'YSSY', city: 'Sydney', lat: -33.9461, lon: 151.1772 },
+    routeDestination: { iata: 'SIN', icao: 'WSSS', city: 'Singapore', lat: 1.3502, lon: 103.9944 },
+  },
+  {
+    lat: -23.43,
+    lon: -46.47,
+    heading: 35,
+    spreadLat: 12,
+    spreadLon: 14,
+    originCountry: 'Brazil',
+    callsignPrefix: 'LAN',
+    routeOrigin: { iata: 'GRU', icao: 'SBGR', city: 'Sao Paulo', lat: -23.4356, lon: -46.4731 },
+    routeDestination: { iata: 'MIA', icao: 'KMIA', city: 'Miami', lat: 25.7932, lon: -80.2906 },
+  },
+  {
+    lat: 37.46,
+    lon: 126.44,
+    heading: 240,
+    spreadLat: 8,
+    spreadLon: 10,
+    originCountry: 'South Korea',
+    callsignPrefix: 'KAL',
+    routeOrigin: { iata: 'ICN', icao: 'RKSI', city: 'Seoul', lat: 37.4691, lon: 126.4505 },
+    routeDestination: { iata: 'TPE', icao: 'RCTP', city: 'Taipei', lat: 25.0777, lon: 121.2328 },
+  },
 ];
 
 const SHIP_CORRIDORS: readonly CorridorDef[] = [
@@ -193,12 +318,23 @@ const SHIP_CORRIDORS: readonly CorridorDef[] = [
 ];
 
 const FLIGHT_CATEGORIES = ['Heavy', 'Large', 'Medium'] as const;
+const FLIGHT_AIRCRAFT_TYPES = ['B77W', 'A359', 'B789', 'A333', 'B738', 'A321'] as const;
 const SHIP_CATEGORIES = [
   'Container Ship',
   'Bulk Carrier',
   'Oil Tanker',
   'LNG Carrier',
   'General Cargo',
+] as const;
+const SHIP_DESTINATIONS = [
+  'KAOHSIUNG',
+  'SINGAPORE',
+  'TOKYO',
+  'ROTTERDAM',
+  'BUSAN',
+  'SHANGHAI',
+  'LOS ANGELES',
+  'SUEZ',
 ] as const;
 
 function createSeededRng(seed: number): () => number {
@@ -288,7 +424,13 @@ export function generateBundledReplayDataset(
     const speed = Math.round((215 + rand() * 55) * 10) / 10;
     const flightNum = String(100 + ((i * 7) % 899));
     const callsign = `${corridor.callsignPrefix}${flightNum}`;
+    const airlineMatch = lookupAirlineByCallsign(callsign);
     const category = FLIGHT_CATEGORIES[i % FLIGHT_CATEGORIES.length]!;
+    const aircraftType = FLIGHT_AIRCRAFT_TYPES[i % FLIGHT_AIRCRAFT_TYPES.length]!;
+    const aircraftModel = lookupAircraftModelByIcao(aircraftType) ?? undefined;
+    const verticalRateMs =
+      i % 5 === 0 ? 4.2 : i % 5 === 3 ? -3.8 : Math.round((rand() - 0.5) * 1.2 * 10) / 10;
+    const squawk = String(2100 + ((i * 37) % 5500)).padStart(4, '0');
 
     const meta: EntityMetadata = {
       id: entityId,
@@ -298,6 +440,19 @@ export function generateBundledReplayDataset(
       name: `${callsign} Commercial`,
       originCountry: corridor.originCountry,
       category,
+      airline: airlineMatch?.ref.en,
+      airlineIcao: airlineMatch?.ref.icao,
+      airlineIata: airlineMatch?.ref.iata,
+      flightNumber: airlineMatch?.flightNumber,
+      routeOrigin: corridor.routeOrigin,
+      routeDestination: corridor.routeDestination,
+      aircraftType,
+      aircraftModel,
+      verticalRateMs,
+      baroAltitudeM: alt,
+      geoAltitudeM: Math.round(alt + 140),
+      squawk,
+      onGround: false,
       lat,
       lon,
       alt,
@@ -324,6 +479,10 @@ export function generateBundledReplayDataset(
     const name = `${corridor.callsignPrefix} VOYAGER ${shipSuffix}`;
     const callsign = `M${String(entityId).slice(-6)}`;
     const category = SHIP_CATEGORIES[i % SHIP_CATEGORIES.length]!;
+    const destination = SHIP_DESTINATIONS[i % SHIP_DESTINATIONS.length]!;
+    const lengthM = Math.round(180 + (i % 6) * 38);
+    const beamM = Math.round(28 + (i % 5) * 6);
+    const draughtM = Math.round((9.2 + (i % 5) * 1.4) * 10) / 10;
 
     const meta: EntityMetadata = {
       id: entityId,
@@ -333,6 +492,11 @@ export function generateBundledReplayDataset(
       name,
       originCountry: corridor.originCountry,
       category,
+      destination,
+      lengthM,
+      beamM,
+      draughtM,
+      navStatus: 'Under way using engine',
       lat,
       lon,
       alt: 0,
@@ -354,11 +518,13 @@ export function generateBundledReplayDataset(
         distanceKm > 0
           ? advanceGeodetic(flight.lat, flight.lon, flight.heading, distanceKm)
           : { lat: flight.lat, lon: flight.lon };
+      const altDelta = (flight.verticalRateMs ?? 0) * elapsedSec;
+      const stepAlt = Math.max(1_500, Math.min(13_500, Math.round(flight.alt + altDelta)));
       return {
         entityId: flight.entityId,
         lat: pos.lat,
         lon: pos.lon,
-        alt: flight.alt,
+        alt: stepAlt,
         heading: flight.heading,
         speed: flight.speed,
       };

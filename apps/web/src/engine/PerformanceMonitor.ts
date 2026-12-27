@@ -188,8 +188,12 @@ export class PerformanceMonitor {
 
     this.override = override;
     if (override === 'auto') {
-      // Returning to 'auto' starts a clean observation window from the initial tier.
-      this.autoTier = this.initialTier;
+      // Returning to 'auto' starts from initialTier on healthy GPUs, or avoids an immediate
+      // Bloom hitch if recent measured FPS is already severely constrained (< 30 FPS).
+      const recentlyConstrained =
+        this.windowSamples.length >= this.minWindowSamples &&
+        this.rollingFps < Math.min(30, this.fpsThreshold);
+      this.autoTier = recentlyConstrained && this.initialTier === 'high' ? 'medium' : this.initialTier;
       this.resetWindow();
     } else {
       this.sustainedLowFpsMs = 0;

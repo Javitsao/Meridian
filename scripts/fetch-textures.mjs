@@ -34,7 +34,8 @@ export const TEXTURE_MANIFEST = Object.freeze([
     attribution: 'NASA Visible Earth (Public Domain)',
     urls: [
       'https://eoimages.gsfc.nasa.gov/images/imagerecords/73000/73909/world.topo.bathy.200412.3x5400x2700.jpg',
-      'https://upload.wikimedia.org/wikipedia/commons/2/23/Blue_Marble_2002.png',
+      'https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-blue-marble.jpg',
+      'https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/planets/earth_atmos_2048.jpg',
     ],
   },
   {
@@ -46,17 +47,19 @@ export const TEXTURE_MANIFEST = Object.freeze([
     urls: [
       'https://eoimages.gsfc.nasa.gov/images/imagerecords/144000/144898/BlackMarble_2016_01deg.jpg',
       'https://eoimages.gsfc.nasa.gov/images/imagerecords/79000/79765/dnb_land_ocean_ice.2012.3600x1800.jpg',
+      'https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-night.jpg',
     ],
   },
   {
     key: 'clouds',
     filename: 'earth_clouds_4k.webp',
-    fallbackExt: '.jpg',
+    fallbackExt: '.png',
     description: 'NASA Visible Earth Global Cloud Cover',
     attribution: 'NASA Visible Earth (Public Domain)',
     urls: [
+      'https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/planets/earth_clouds_1024.png',
+      'https://cdn.jsdelivr.net/gh/mrdoob/three.js@dev/examples/textures/planets/earth_clouds_1024.png',
       'https://eoimages.gsfc.nasa.gov/images/imagerecords/57000/57747/cloud_combined_2048.jpg',
-      'https://upload.wikimedia.org/wikipedia/commons/e/e1/Earth_clouds.jpg',
     ],
   },
 ]);
@@ -322,7 +325,10 @@ async function fetchAsset(asset, options, encoder) {
       }
     } catch (err) {
       lastError = err;
-      const reason = err instanceof Error ? err.message : String(err);
+      const baseReason = err instanceof Error ? err.message : String(err);
+      const cause = err && typeof err === 'object' ? err.cause : undefined;
+      const causeCode = cause && typeof cause === 'object' ? cause.code || cause.message : undefined;
+      const reason = causeCode ? `${baseReason} (${causeCode})` : baseReason;
       process.stderr.write(`[warn]  ${asset.key.padEnd(6)} failed from ${url}: ${reason}\n`);
     }
   }
@@ -372,15 +378,20 @@ async function main() {
     );
     for (const item of selected) {
       const existing = findExistingTexture(options.outDir, item);
+      const targetName = encoder
+        ? item.filename
+        : item.filename.replace(/\.webp$/, item.fallbackExt);
       const status = existing
         ? options.force
           ? `EXISTS (would re-download with --force: ${existing})`
           : `EXISTS (${existing})`
         : 'MISSING (procedural fallback active)';
+      const mirrorNote =
+        item.urls.length > 1 ? ` (+${item.urls.length - 1} fallback mirrors)` : '';
       process.stdout.write(
-        `- ${item.key.padEnd(6)} | ${item.filename.padEnd(21)} | ${status}\n` +
+        `- ${item.key.padEnd(6)} | ${targetName.padEnd(21)} | ${status}\n` +
           `  desc: ${item.description}\n` +
-          `  src:  ${item.urls[0]}\n`,
+          `  src:  ${item.urls[0]}${mirrorNote}\n`,
       );
     }
     process.exit(0);

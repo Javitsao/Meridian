@@ -144,5 +144,145 @@ describe('ReplayManager rolling recording, disk persistence & deterministic play
     // Frames span 90s -> oldest frames beyond 60s window must be pruned (leaves 7 frames spanning 60s)
     const firstRetained = decodeTelemetryFrame(rolling.nextFrameBinary('flights'));
     expect(firstRetained.timestampMs).toBe(t0 + 30_000);
+
+    // Stale recordedMetadata entries older than maxDurationMs are pruned alongside aged-out frames
+    const staleEntityId = 0x777777;
+    rolling.recordFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: t0 + 100_000,
+      entities: [{ entityId: staleEntityId, lat: 10, lon: 10, alt: 9_000, heading: 0, speed: 200 }],
+    });
+    expect(rolling.getRecordedEntityMetadata('flights', staleEntityId)).toBeDefined();
+    rolling.recordFrame(makeFlightFrame(t0 + 200_000, 0.2));
+    expect(rolling.getRecordedEntityMetadata('flights', staleEntityId)).toBeUndefined();
+  });
+
+  it('supports honest point-in-time historical lookup without substituting synthetic demo fixtures and preserves history across playback source switches', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'meridian-history-meta-'));
+    const metaPath = join(tempDir, 'replay-metadata.json');
+
+    try {
+      const baseMs = Date.UTC(2026, 11, 26, 10, 0, 0);
+      const mgr = new ReplayManager({ initialMode: 'live', recording: true, maxDurationMs: 3_600_000 });
+
+      // Before recording any real frames, history status honestly reports no recorded archive
+      const emptyStatus = mgr.getHistoryStatus();
+      expect(emptyStatus.hasRecordedHistory).toBe(false);
+      expect(emptyStatus.earliestMs).toBeNull();
+      expect(mgr.getHistoricalLayerSnapshot('flights', baseMs).available).toBe(false);
+      expect(mgr.getHistoricalLayerSnapshot('ships', baseMs).available).toBe(false);
+
+      // Record real frames with entity metadata
+      mgr.recordFrame(makeFlightFrame(baseMs, 0), [
+        {
+          id: 0x899001,
+          entityId: 0x899001,
+          layer: 'flights',
+          callsign: 'EVA101',
+          name: 'EVA101 Commercial',
+          originCountry: 'Taiwan',
+          category: 'Heavy',
+          lat: 25.033,
+          lon: 121.5654,
+          alt: 10_500,
+          heading: 45,
+          speed: 240,
+          lastSeenMs: baseMs,
+        },
+      ]);
+      mgr.recordFrame(makeFlightFrame(baseMs + 60_000, 0.5));
+      mgr.recordFrame(makeShipFrame(baseMs + 30_000, 0.1), [
+        {
+          id: 987_654_321,
+          entityId: 987_654_321,
+          layer: 'ships',
+          callsign: 'BKSG',
+          name: 'EVER FORWARD',
+          originCountry: 'Taiwan',
+          category: 'Cargo',
+          lat: 24.1,
+          lon: 119.9,
+          alt: 0,
+          heading: 30,
+          speed: 9.5,
+          lastSeenMs: baseMs + 30_000,
+        },
+      ]);
+
+      const status = mgr.getHistoryStatus();
+      expect(status.hasRecordedHistory).toBe(true);
+      expect(status.earliestMs).toBe(baseMs);
+      expect(status.latestMs).toBe(baseMs + 60_000);
+      expect(status.flightFrameCount).toBe(2);
+      expect(status.shipFrameCount).toBe(1);
+
+      // Exact nearest snapshot lookup within drift window
+      const flightSnap = mgr.getHistoricalLayerSnapshot('flights', baseMs + 50_000, 30_000);
+      expect(flightSnap.available).toBe(true);
+      expect(flightSnap.snapshotMs).toBe(baseMs + 60_000);
+      expect(flightSnap.driftMs).toBe(10_000);
+      expect(flightSnap.entities[0]!.lat).toBeCloseTo(25.533, 3);
+      expect(flightSnap.index.find((e) => e.entityId === 0x899001)?.callsign).toBe('EVA101');
+
+      // Timestamp far outside recorded range returns available: false (never bundled demo data)
+      const ancientSnap = mgr.getHistoricalLayerSnapshot('flights', Date.UTC(2024, 3, 3, 6, 0, 0), 300_000);
+      expect(ancientSnap.available).toBe(false);
+      expect(ancientSnap.entities).toHaveLength(0);
+
+      // Switching playbackSource to 'bundled' serves demo fixtures while keeping recorded history intact
+      mgr.setPlaybackSource('bundled');
+      expect(mgr.getHistoryStatus().flightFrameCount).toBe(2);
+      expect(mgr.getHistoricalLayerSnapshot('ships', baseMs + 30_000, 60_000).available).toBe(true);
+
+      // Companion metadata persistence round-trips cleanly
+      const saved = mgr.saveMetadataToFile(metaPath);
+      expect(saved).toBeGreaterThanOrEqual(2);
+      const reloaded = new ReplayManager();
+      expect(reloaded.loadMetadataFromFile(metaPath)).toBe(saved);
+      expect(reloaded.getRecordedEntityMetadata('ships', 987_654_321)?.name).toBe('EVER FORWARD');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retrieves per-entity tracks in O(1) time without decoding stored frames and prunes aged-out tracks', () => {
+    const baseMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+    const mgr = new ReplayManager({ initialMode: 'live', recording: true, maxDurationMs: 600_000 });
+
+    // Record 100 frames x 400 ships (40,000 entity-frame records)
+    for (let f = 0; f < 100; f++) {
+      const ts = baseMs + f * 5_000;
+      const entities = Array.from({ length: 400 }, (_, i) => ({
+        entityId: 400_000_000 + i,
+        lat: 20 + f * 0.01,
+        lon: 120 + i * 0.01,
+        alt: 0,
+        heading: 90,
+        speed: 8.5,
+      }));
+      mgr.recordFrame({ version: BINARY_PROTOCOL_VERSION, layer: 'ships', timestampMs: ts, entities });
+    }
+
+    const t0 = performance.now();
+    const track = mgr.getEntityTrack('ships', 400_000_123, { source: 'recorded', maxPoints: 120 });
+    const elapsedMs = performance.now() - t0;
+
+    expect(track.source).toBe('recorded');
+    expect(track.points).toHaveLength(100);
+    expect(track.points[0]!.timestampMs).toBe(baseMs);
+    expect(track.points[99]!.timestampMs).toBe(baseMs + 99 * 5_000);
+    // O(1) lookup must be orders of magnitude faster than scanning 100 frames x 400 entities
+    expect(elapsedMs).toBeLessThan(20);
+
+    // Advancing past maxDurationMs evicts expired entity track cleanly
+    mgr.recordFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'ships',
+      timestampMs: baseMs + 1_200_000,
+      entities: [{ entityId: 999_000_001, lat: 25, lon: 121, alt: 0, heading: 0, speed: 5 }],
+    });
+    expect(mgr.getEntityTrack('ships', 400_000_123, { source: 'recorded' }).points).toHaveLength(0);
+    expect(mgr.getEntityTrack('ships', 999_000_001, { source: 'recorded' }).points).toHaveLength(1);
   });
 });

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   EARTH_RADIUS_CABLES,
   EARTH_RADIUS_EARTHQUAKES,
@@ -203,5 +205,121 @@ describe('StaticLayers — Submarine Cables & USGS Earthquake Ripples (AC-13)', 
     layers.dispose();
     layers.dispose(); // idempotent
     expect(layers.isDisposed()).toBe(true);
+  });
+
+  it('builds the complete bundled TeleGeography global submarine cable dataset (>= 500 cables) cleanly into one LineSegments geometry', () => {
+    const geojsonPath = resolve(process.cwd(), 'public/data/submarine_cables.geojson');
+    const fullGeoJson = JSON.parse(
+      readFileSync(geojsonPath, 'utf8'),
+    ) as SubmarineCableFeatureCollection;
+
+    expect(fullGeoJson.type).toBe('FeatureCollection');
+    expect(fullGeoJson.features.length).toBeGreaterThanOrEqual(500);
+
+    const startMs = performance.now();
+    const built = buildSubmarineCableGeometry(fullGeoJson);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(built.cableCount).toBeGreaterThanOrEqual(500);
+    expect(built.segmentCount).toBeGreaterThan(5_000);
+    expect(elapsedMs).toBeLessThan(1_000);
+
+    const posAttr = built.geometry.getAttribute('position') as THREE.BufferAttribute;
+    expect(posAttr.count).toBe(built.vertexCount);
+    // Spot-check vertices across the entire global cable buffer for finiteness and exact surface clearance
+    const stride = Math.max(1, Math.floor(posAttr.count / 200));
+    for (let i = 0; i < posAttr.count; i += stride) {
+      const r = Math.hypot(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+      expect(Number.isFinite(r)).toBe(true);
+      expect(r).toBeCloseTo(EARTH_RADIUS_CABLES, 3);
+    }
+
+    built.geometry.dispose();
+  });
+
+  it('picks front-facing earthquakes and submarine cables by screen coordinates while culling occluded far-side features', () => {
+    const testCables: SubmarineCableFeatureCollection = {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { id: 'front-cable', name: 'Front Atlantic Cable', color: '#22d3ee' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [-5, 0],
+              [5, 0],
+            ],
+          },
+        },
+        {
+          type: 'Feature',
+          properties: { id: 'back-cable', name: 'Occluded Pacific Cable', color: '#38bdf8' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [175, 0],
+              [-175, 0],
+            ],
+          },
+        },
+      ],
+    };
+
+    const testQuakes: EarthquakeEvent[] = [
+      {
+        id: 'front-eq',
+        lat: 0,
+        lon: 0,
+        depthKm: 15,
+        magnitude: 5.8,
+        place: 'Front Epicenter',
+        timeMs: 1_766_700_000_000,
+      },
+      {
+        id: 'back-eq',
+        lat: 0,
+        lon: 180,
+        depthKm: 20,
+        magnitude: 6.2,
+        place: 'Far Side Epicenter',
+        timeMs: 1_766_700_000_000,
+      },
+    ];
+
+    const layers = new StaticLayers({
+      cablesGeoJson: testCables,
+      earthquakes: testQuakes,
+    });
+
+    const camera = new THREE.PerspectiveCamera(45, 1280 / 720, 0.1, 5000);
+    // Camera facing lon=0, lat=0 (-X axis)
+    camera.position.set(-260, 0, 0);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    camera.updateProjectionMatrix();
+
+    // Direct center hits front earthquake (not occluded back earthquake)
+    const pickedEq = layers.pickEarthquakeAtScreenPoint(640, 360, 1280, 720, camera);
+    expect(pickedEq).not.toBeNull();
+    expect(pickedEq!.event.id).toBe('front-eq');
+
+    // Direct center hits front cable (not occluded back cable)
+    const pickedCable = layers.pickCableAtScreenPoint(640, 360, 1280, 720, camera, 10);
+    expect(pickedCable).not.toBeNull();
+    expect(pickedCable!.cable.id).toBe('front-cable');
+    expect(pickedCable!.cable.name).toBe('Front Atlantic Cable');
+    expect(pickedCable!.cable.estimatedLengthKm).toBeGreaterThan(500);
+
+    // Highlight setters toggle overlays cleanly without adding extra top-level LineSegments
+    layers.setSelectedCableId('front-cable');
+    layers.setSelectedEarthquakeId('front-eq');
+    expect(layers.group.children.filter((c) => c instanceof THREE.LineSegments)).toHaveLength(1);
+
+    // Clicking empty sky picks nothing
+    expect(layers.pickEarthquakeAtScreenPoint(10, 10, 1280, 720, camera)).toBeNull();
+    expect(layers.pickCableAtScreenPoint(10, 10, 1280, 720, camera, 10)).toBeNull();
+
+    layers.dispose();
   });
 });

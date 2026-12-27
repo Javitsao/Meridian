@@ -17,8 +17,11 @@ describe('Earth shader, atmosphere, clouds & procedural fallback (AC-05)', () =>
     expect(earth.globeMesh.material).toBeInstanceOf(THREE.ShaderMaterial);
     expect(earth.globeMesh.material.fragmentShader).toContain('smoothstep(-0.15, 0.15');
     expect(earth.globeMesh.material.fragmentShader).toContain('uSunDirection');
-    // Guard against GLSL ES pow(negative, y) UB on the night hemisphere
+    // Guard against GLSL ES pow(negative, y) and normalize(vec3(0.0)) UB on the night hemisphere
     expect(earth.globeMesh.material.fragmentShader).not.toMatch(/pow\s*\(\s*ndotl/);
+    expect(earth.globeMesh.material.fragmentShader).not.toContain('normalize(sunDir + viewDir)');
+    expect(earth.globeMesh.material.fragmentShader).toContain('halfLen > 1e-4');
+    expect(earth.globeMesh.material.fragmentShader).toContain('1.0 / 2.2');
     expect(earth.globeMesh.material.fragmentShader).toContain('clamp(1.0 - max(dot(');
     expect(earth.atmosphereMesh.material.fragmentShader).toContain('clamp(1.0 - ndotv');
     expect(earth.globeUniforms.uDayMap.value).toBeInstanceOf(THREE.Texture);
@@ -55,9 +58,23 @@ describe('Earth shader, atmosphere, clouds & procedural fallback (AC-05)', () =>
     expect(angleDeg).toBeGreaterThan(85);
     expect(angleDeg).toBeLessThan(95);
 
-    // Clouds visibility toggle
-    earth.update(initialUtc + 6 * 3_600_000, 0, false);
+    // Clouds visibility toggle & Day/Night lighting mode uniform toggle
+    expect(earth.globeUniforms.uDayNightEnabled.value).toBe(1.0);
+    expect(earth.cloudsUniforms.uDayNightEnabled.value).toBe(1.0);
+    earth.update(initialUtc + 6 * 3_600_000, 0, false, false);
     expect(earth.cloudsMesh.visible).toBe(false);
+    expect(earth.globeUniforms.uDayNightEnabled.value).toBe(0.0);
+    expect(earth.cloudsUniforms.uDayNightEnabled.value).toBe(0.0);
+    earth.update(initialUtc + 6 * 3_600_000, 0, true, true);
+    expect(earth.globeUniforms.uDayNightEnabled.value).toBe(1.0);
+
+    // Close-zoom cloud fade-out removes blurry cloud haze over street-level HD map tiles
+    earth.update(initialUtc + 6 * 3_600_000, 0, true, true, 100.22);
+    expect(earth.cloudsUniforms.uOpacity.value).toBe(0);
+    expect(earth.cloudsMesh.visible).toBe(false);
+    earth.update(initialUtc + 6 * 3_600_000, 0, true, true, 250);
+    expect(earth.cloudsUniforms.uOpacity.value).toBeGreaterThan(0.4);
+    expect(earth.cloudsMesh.visible).toBe(true);
 
     // Procedural fallback active when external 4K .webp textures are absent
     expect(earth.isUsingProceduralFallback()).toBe(true);

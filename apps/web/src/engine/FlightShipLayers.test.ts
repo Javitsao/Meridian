@@ -9,8 +9,14 @@ import {
 } from '@meridian/shared';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
+import { EntityTrackOverlay, buildProjectedCourseVertices, buildTrackVertices } from './EntityTrackOverlay';
 import { FlightLayer } from './FlightLayer';
 import { ShipLayer } from './ShipLayer';
+import {
+  MAX_ZOOM_SCALE_MULTIPLIER,
+  MIN_ZOOM_SCALE_MULTIPLIER,
+  computeZoomCompensatedScale,
+} from './dynamicEntityLayer';
 
 function decomposeMatrix(matrix: THREE.Matrix4) {
   const pos = new THREE.Vector3();
@@ -70,6 +76,12 @@ describe('FlightLayer & ShipLayer InstancedMesh + Buffered Interpolation (AC-12)
     const shipMeshes = shipLayer.group.children.filter((c) => c instanceof THREE.InstancedMesh);
     expect(flightMeshes).toHaveLength(1);
     expect(shipMeshes).toHaveLength(1);
+
+    // Detailed multi-part 3D aircraft & ship silhouettes with per-part vertex shading
+    expect(flightLayer.mesh.geometry.hasAttribute('color')).toBe(true);
+    expect(flightLayer.mesh.geometry.getAttribute('position').count).toBeGreaterThan(60);
+    expect(shipLayer.mesh.geometry.hasAttribute('color')).toBe(true);
+    expect(shipLayer.mesh.geometry.getAttribute('position').count).toBeGreaterThan(60);
 
     expect(flightLayer.mesh.count).toBe(count);
     expect(shipLayer.mesh.count).toBe(count);
@@ -204,5 +216,106 @@ describe('FlightLayer & ShipLayer InstancedMesh + Buffered Interpolation (AC-12)
     expect(shipLayer.pickAtScreenPoint(10, 10, 1280, 720, camera, 16)).toBeNull();
 
     shipLayer.dispose();
+  });
+
+  it('compensates aircraft and ship world scale with camera distance so zooming in never blows up icons', () => {
+    const flightLayer = new FlightLayer();
+    const shipLayer = new ShipLayer();
+
+    // Entity sits at lat=0, lon=0 => (-R, 0, 0)
+    flightLayer.pushFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: 1_000,
+      entities: [{ entityId: 0x899001, lat: 0, lon: 0, alt: 10_000, heading: 90, speed: 240 }],
+    });
+    shipLayer.pushFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'ships',
+      timestampMs: 1_000,
+      entities: [{ entityId: 987_654_321, lat: 0, lon: 0, alt: 0, heading: 90, speed: 9.0 }],
+    });
+
+    // Orbital overview camera at (-300, 0, 0) -> distance ~200
+    const farCam = new THREE.Vector3(-300, 0, 0);
+    flightLayer.update(1_000, farCam);
+    shipLayer.update(1_000, farCam);
+    const farFlightScale = decomposeMatrix(flightLayer.getEntityMatrix(0x899001)!).scale.x;
+    const farShipScale = decomposeMatrix(shipLayer.getEntityMatrix(987_654_321)!).scale.x;
+
+    // Close-up zoom camera at (-120, 0, 0) -> 10x closer (distance ~20)
+    const closeCam = new THREE.Vector3(-120, 0, 0);
+    flightLayer.update(1_000, closeCam);
+    shipLayer.update(1_000, closeCam);
+    const closeFlightScale = decomposeMatrix(flightLayer.getEntityMatrix(0x899001)!).scale.x;
+    const closeShipScale = decomposeMatrix(shipLayer.getEntityMatrix(987_654_321)!).scale.x;
+
+    // World scale must shrink drastically on 10x zoom-in so on-screen size stays comfortable (~1.2x instead of 10x!)
+    expect(closeFlightScale).toBeLessThan(farFlightScale * 0.2);
+    expect(closeShipScale).toBeLessThan(farShipScale * 0.2);
+    expect(closeFlightScale / farFlightScale).toBeGreaterThan(0.08);
+
+    // Pure helper clamping checks
+    expect(computeZoomCompensatedScale(200)).toBeCloseTo(1.0, 5);
+    expect(computeZoomCompensatedScale(1)).toBe(MIN_ZOOM_SCALE_MULTIPLIER);
+    expect(computeZoomCompensatedScale(5000)).toBe(MAX_ZOOM_SCALE_MULTIPLIER);
+
+    flightLayer.dispose();
+    shipLayer.dispose();
+  });
+
+  it('builds 3D great-circle past track, projected forward course, and flight altitude drop-line in EntityTrackOverlay', () => {
+    const overlay = new EntityTrackOverlay();
+
+    const pastVerts = buildTrackVertices('flights', [
+      { timestampMs: 1_000, lat: 35, lon: 179.0, alt: 10_000, heading: 90, speed: 245 },
+      { timestampMs: 11_000, lat: 35, lon: -179.0, alt: 11_000, heading: 90, speed: 245 },
+    ]);
+    expect(pastVerts.length).toBeGreaterThanOrEqual(6);
+    // Midpoint stays near antimeridian (+X > 75) rather than cutting through 0° longitude
+    const midIdx = Math.floor(pastVerts.length / 6) * 3;
+    expect(pastVerts[midIdx]).toBeGreaterThan(75);
+
+    const projVerts = buildProjectedCourseVertices('flights', {
+      entityId: 0x899001,
+      lat: 25.033,
+      lon: 121.5654,
+      alt: 10_800,
+      heading: 55,
+      speed: 250,
+    });
+    expect(projVerts.length).toBeGreaterThan(30);
+
+    overlay.updateTrack(
+      'flights',
+      [
+        { timestampMs: 1_000, lat: 24.8, lon: 121.2, alt: 10_000, heading: 55, speed: 250 },
+        { timestampMs: 11_000, lat: 25.033, lon: 121.5654, alt: 10_800, heading: 55, speed: 250 },
+      ],
+      { entityId: 0x899001, lat: 25.033, lon: 121.5654, alt: 10_800, heading: 55, speed: 250 },
+    );
+    expect(overlay.group.visible).toBe(true);
+    expect(overlay.pastLine.visible).toBe(true);
+    expect(overlay.projectedLine.visible).toBe(true);
+    expect(overlay.dropLine.visible).toBe(true);
+    expect(overlay.getPastPointCount()).toBeGreaterThanOrEqual(2);
+    expect(overlay.getProjectedPointCount()).toBeGreaterThanOrEqual(2);
+
+    // Ships suppress altitude vertical drop-line cleanly
+    overlay.updateTrack(
+      'ships',
+      [
+        { timestampMs: 1_000, lat: 24.1, lon: 119.8, alt: 0, heading: 30, speed: 8.5 },
+        { timestampMs: 6_000, lat: 24.15, lon: 119.85, alt: 0, heading: 30, speed: 8.5 },
+      ],
+      { entityId: 987_654_321, lat: 24.15, lon: 119.85, alt: 0, heading: 30, speed: 8.5 },
+    );
+    expect(overlay.dropLine.visible).toBe(false);
+    expect(overlay.pastLine.visible).toBe(true);
+
+    overlay.clear();
+    expect(overlay.group.visible).toBe(false);
+    overlay.dispose();
+    expect(overlay.isDisposed()).toBe(true);
   });
 });

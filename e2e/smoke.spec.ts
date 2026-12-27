@@ -86,6 +86,11 @@ test.describe('Meridian Phase 1–4 full-stack browser & telemetry proxy E2E smo
     expect(toReplayRes.status()).toBe(200);
     expect(((await toReplayRes.json()) as { mode: string }).mode).toBe('replay');
 
+    const badUpstreamRes = await request.post('/api/replay/mode', {
+      data: { mode: 'hybrid', enableUpstream: 'invalid' },
+    });
+    expect(badUpstreamRes.status()).toBe(400);
+
     // 2. Load Meridian web app and confirm WebGL canvas mounts cleanly
     await page.goto('/', { waitUntil: 'networkidle' });
 
@@ -105,7 +110,7 @@ test.describe('Meridian Phase 1–4 full-stack browser & telemetry proxy E2E smo
 
     // 4. Phase 3 LayerPanel: 6 layer toggles, Starlink group, Flight >= 10,000 m, and search (AC-13, AC-16)
     await expect(page.getByTestId('meridian-layer-panel')).toBeVisible();
-    await expect(page.getByTestId('layer-count-cables')).toHaveText('15');
+    await expect(page.getByTestId('layer-count-cables')).toHaveText(/^(?:[5-9]\d{2}|[1-9],\d{3})$/);
     await expect(page.getByTestId('layer-count-earthquakes')).toHaveText('10');
 
     await page.getByTestId('layer-toggle-clouds').click();
@@ -122,11 +127,24 @@ test.describe('Meridian Phase 1–4 full-stack browser & telemetry proxy E2E smo
     await page.getByTestId('filter-reset-btn').click();
     await expect(page.getByTestId('layer-count-satellites')).toHaveText('2,500');
 
-    // Search ISS by NORAD ID 25544 and select from results
+    // Switch basemap to Offline Globe before Lock-On swoop so offline CI guarantees 0 external tile fetches
+    await expect(page.getByTestId('meridian-basemap-section')).toBeVisible();
+    await page.getByTestId('map-style-globe').click();
+    await expect(page.getByTestId('map-style-globe')).toHaveAttribute('aria-pressed', 'true');
+
+    // Search a bundled flight and verify the upgraded EICAS Altitude & Speed Profile chart renders cleanly
+    await page.getByTestId('filter-search-input').fill('EVA');
+    const firstFlightMatch = page.locator('[data-testid^="search-match-flights-"]').first();
+    await expect(firstFlightMatch).toBeVisible();
+    await firstFlightMatch.click();
+    await expect(page.getByTestId('inspector-altitude-profile-panel')).toBeVisible();
+    await expect(page.getByTestId('inspector-altitude-sparkline')).toBeVisible();
+
+    // Search ISS by NORAD ID 25544 and select from results (auto-clears search filter so globe stays populated)
     await page.getByTestId('filter-search-input').fill('25544');
     await expect(page.getByTestId('search-match-satellite-25544')).toBeVisible();
     await page.getByTestId('search-match-satellite-25544').click();
-    await page.getByTestId('filter-search-clear').click();
+    await expect(page.getByTestId('filter-search-input')).toHaveValue('');
 
     // 5. Inspector + Phase 3 Lock-On Camera Tracking + Escape unlock (AC-07, AC-14)
     await expect(page.getByTestId('inspector-name')).toContainText('ISS (ZARYA)');
@@ -238,6 +256,17 @@ test.describe('Meridian Phase 1–4 full-stack browser & telemetry proxy E2E smo
 
     await page.getByTestId('radar-clear-btn').click();
     await expect(page.getByTestId('radar-preset-taipei')).toBeVisible();
+
+    // 8b. Exercise Earth Daylight toggle and multi-language switcher (en -> zh-TW -> en)
+    await page.getByTestId('lighting-mode-daylight').click();
+    await expect(page.getByTestId('lighting-mode-daylight')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('lighting-mode-daynight').click();
+    await expect(page.getByTestId('lighting-mode-daynight')).toHaveAttribute('aria-pressed', 'true');
+
+    await page.getByTestId('topbar-locale-select').selectOption('zh-TW');
+    await expect(page.getByTestId('meridian-layer-panel')).toContainText('圖層與篩選');
+    await page.getByTestId('topbar-locale-select').selectOption('en');
+    await expect(page.getByTestId('meridian-layer-panel')).toContainText('LAYERS & FILTERS');
 
     // 9. Exercise TimeScrubber controls (1000x -> Pause -> LIVE)
     const topBarMode = page.getByTestId('topbar-sim-mode');

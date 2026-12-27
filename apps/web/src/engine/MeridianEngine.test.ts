@@ -1,4 +1,8 @@
-import { BINARY_PROTOCOL_VERSION, EARTH_RADIUS_SCENE } from '@meridian/shared';
+import {
+  BINARY_PROTOCOL_VERSION,
+  EARTH_RADIUS_SCENE,
+  latLonRadiusToCartesian,
+} from '@meridian/shared';
 import * as THREE from 'three';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FALLBACK_TLE_TEXT } from '../data/fallbackTle';
@@ -807,5 +811,390 @@ describe('MeridianEngine Phase 1 integration (AC-03, AC-05, AC-06, AC-07, AC-08)
     engine.dispose();
     expect(engine.postProcessing.isDisposed()).toBe(true);
     expect(composerDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates dayNightEnabled lighting mode to Earth uniforms and triggers setTelemetryFeedMode with enableUpstream', async () => {
+    const fetchMock = vi.fn<BrowserFetchLike>(async (url) => {
+      if (url.includes('/api/replay/mode')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({
+            mode: 'replay',
+            serverMode: 'hybrid',
+            recording: true,
+            frameCount: 2,
+            durationSec: 10,
+          }),
+        };
+      }
+      if (url.includes('/api/satellites/tle')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'live' },
+          text: async () => FALLBACK_TLE_TEXT,
+          json: async () => ({}),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ source: 'fallback', updatedAt: '2026-12-26T00:00:00.000Z', events: [], flights: [], ships: [] }),
+      };
+    });
+
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enableDamping: false,
+      dampingFactor: 0,
+      minDistance: 0,
+      maxDistance: 0,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const engine = new MeridianEngine({
+      container,
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: createInlineSatelliteWorker,
+      createTelemetryClient: (handlers) =>
+        new TelemetryClient({
+          wsUrl: 'ws://127.0.0.1:3001/ws/telemetry',
+          fetchFn: fetchMock,
+          webSocketFactory: () => ({
+            binaryType: 'arraybuffer',
+            readyState: 1,
+            onopen: null,
+            onmessage: null,
+            onerror: null,
+            onclose: null,
+            close: vi.fn(),
+          }),
+          ...handlers,
+        }),
+      earthOptions: { loadExternalTextures: false },
+    });
+
+    useMeridianStore.getState().setDayNightEnabled(false);
+    engine.stepFrame(16.6);
+    expect(engine.earth.globeUniforms.uDayNightEnabled.value).toBe(0.0);
+    expect(engine.earth.cloudsUniforms.uDayNightEnabled.value).toBe(0.0);
+
+    useMeridianStore.getState().setDayNightEnabled(true);
+    engine.stepFrame(16.6);
+    expect(engine.earth.globeUniforms.uDayNightEnabled.value).toBe(1.0);
+
+    await engine.setTelemetryFeedMode('hybrid');
+    const modeCall = fetchMock.mock.calls.find(([url]) => url.includes('/api/replay/mode'));
+    expect(modeCall).toBeDefined();
+    expect(JSON.parse(modeCall![1]!.body!)).toEqual({ mode: 'hybrid', enableUpstream: true });
+    expect(useMeridianStore.getState().serverMode).toBe('hybrid');
+
+    engine.dispose();
+  });
+
+  it('enforces Round 1 UAT fixes: synchronous search with prefix ranking, hidden-target unlock, filtered radar scope, armed off-globe feedback, and live clock wall sync', async () => {
+    const startUtc = Date.UTC(2026, 11, 26, 6, 0, 0);
+    const customTle = [
+      'ISS (ZARYA)',
+      '1 25544U 98067A   26360.00000000  .00001200  00000-0  10000-4 0  9995',
+      '2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.49815350000018',
+      'SPACEVAN-001',
+      '1 59002U 24001B   26360.00000000  .00001200  00000-0  10000-4 0  9998',
+      '2 59002  53.0539 100.0000 0001500  85.0000 275.0000 15.06391200000019',
+      'NAVSTAR 43 (USA 132)',
+      '1 24876U 97035A   26360.00000000  .00000000  00000-0  00000-0 0  9992',
+      '2 24876  55.4408 111.1234 0050000 120.0000 240.0000  2.00563120000011',
+    ].join('\n');
+
+    useMeridianStore.setState({
+      simTimeMs: startUtc,
+      liveClock: true,
+      timeScale: 1,
+      paused: false,
+      layers: {
+        satellites: true,
+        flights: true,
+        ships: true,
+        cables: true,
+        earthquakes: true,
+        clouds: true,
+      },
+      filters: { satelliteGroup: 'ALL', minFlightAltitudeM: 0, searchQuery: '' },
+      radarRespectFilters: true,
+      radarArmed: false,
+      radarFeedback: null,
+      radarQuery: null,
+      selectedNoradId: null,
+      selectedSatellite: null,
+      selectedEntityKey: null,
+      selectedEntity: null,
+      selectedTargetHiddenReason: null,
+      lockedTarget: null,
+    });
+
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enabled: true,
+      target: new THREE.Vector3(0, 0, 0),
+      enableDamping: false,
+      dampingFactor: 0,
+      minDistance: EARTH_RADIUS_SCENE * 1.15,
+      maxDistance: EARTH_RADIUS_SCENE * 8,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const engine = new MeridianEngine({
+      container,
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: () => createInlineSatelliteWorker(),
+      tleText: customTle,
+      earthOptions: { loadExternalTextures: false },
+    });
+
+    engine.flights.setEntityLabels([
+      { entityId: 0x899001, callsign: 'EVA165', name: 'EVA165 Commercial' },
+    ]);
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: startUtc,
+      entities: [
+        { entityId: 0x899001, lat: 25.03, lon: 121.57, alt: 9_000, heading: 45, speed: 240 },
+      ],
+    });
+
+    // 1. NAVSTAR is classified into GPS group
+    useMeridianStore.getState().setSatelliteGroupFilter('GPS');
+    expect(useMeridianStore.getState().visibleSatelliteCount).toBe(1);
+    expect(engine.satellites.getVisibleNoradIds()).toEqual([24876]);
+    useMeridianStore.getState().resetFilters();
+
+    // 2. Synchronous search ranks prefix match (EVA165) above substring match (SPACEVAN-001) without waiting for stepFrame
+    useMeridianStore.getState().setSearchQuery('EVA');
+    const matches = useMeridianStore.getState().searchMatches;
+    expect(matches[0]?.label).toBe('EVA165');
+    expect(useMeridianStore.getState().searchTotalCount).toBe(2);
+
+    // 3. Unfiltered count reported when active filter hides search hits
+    useMeridianStore.getState().setSatelliteGroupFilter('STARLINK');
+    useMeridianStore.getState().setSearchQuery('ISS');
+    expect(useMeridianStore.getState().searchMatches).toHaveLength(0);
+    expect(useMeridianStore.getState().unfilteredSearchCount).toBe(1);
+    useMeridianStore.getState().resetFilters();
+
+    // 4. Hiding layer while locked immediately releases camera lock and flags selectedTargetHiddenReason
+    expect(engine.selectSatelliteByNoradId(25544, false)).toBe(true);
+    expect(engine.lockSelectedTarget()).toBe(true);
+    expect(useMeridianStore.getState().lockedTarget).not.toBeNull();
+    useMeridianStore.getState().setLayerVisible('satellites', false);
+    expect(useMeridianStore.getState().lockedTarget).toBeNull();
+    expect(engine.cameraController.isLocked()).toBe(false);
+    expect(useMeridianStore.getState().selectedTargetHiddenReason).toBe('layer');
+
+    // Quick Acquire auto-restores visibility & clears conflicting search filter cleanly
+    useMeridianStore.getState().setSearchQuery('ZZZZZ');
+    expect(engine.selectSatelliteByNoradId(25544, true)).toBe(true);
+    expect(useMeridianStore.getState().layers.satellites).toBe(true);
+    expect(useMeridianStore.getState().filters.searchQuery).toBe('');
+    expect(useMeridianStore.getState().selectedTargetHiddenReason).toBeNull();
+
+    // 5. Spatial radar respects active layer toggles & filters when radarRespectFilters is true
+    useMeridianStore.getState().setLayerVisible('flights', false);
+    const filteredRadar = engine.triggerRadarQuery(25.03, 121.57, 500);
+    expect(filteredRadar.result.flights).toEqual([]);
+    useMeridianStore.getState().setRadarRespectFilters(false);
+    expect(useMeridianStore.getState().radarQuery?.flights).toEqual([0x899001]);
+    useMeridianStore.getState().setLayerVisible('flights', true);
+    useMeridianStore.getState().setRadarRespectFilters(true);
+
+    // 6. Armed radar click outside Earth keeps SCAN armed and emits missed_earth feedback
+    useMeridianStore.getState().setRadarArmed(true);
+    canvas.dispatch('pointerdown', { clientX: 5, clientY: 5, button: 0 });
+    canvas.dispatch('pointerup', { clientX: 5, clientY: 5, button: 0 });
+    expect(useMeridianStore.getState().radarArmed).toBe(true);
+    expect(useMeridianStore.getState().radarFeedback).toBe('missed_earth');
+
+    // 7. Live wall-clock sync pins simTimeMs directly to wallClockNowMs without drift
+    const liveWallMs = startUtc + 12_345;
+    engine.stepFrame(16.6, liveWallMs);
+    expect(useMeridianStore.getState().simTimeMs).toBe(liveWallMs);
+
+    // 8. Keyboard orbit & zoom nudges move unlocked camera cleanly
+    const camBefore = engine.camera.position.clone();
+    engine.nudgeCameraOrbit(0.15, 0);
+    expect(engine.camera.position.distanceTo(camBefore)).toBeGreaterThan(1);
+
+    // 9. Historical point-in-time seek suspends live WS overwrites and returnToLive restores live frames cleanly
+    const pastTargetMs = Date.UTC(2024, 3, 3, 6, 0, 0);
+    await engine.seekHistoricalTime(pastTargetMs, { pause: true });
+    expect(useMeridianStore.getState().historicalMode).toBe(true);
+    expect(useMeridianStore.getState().simTimeMs).toBe(pastTargetMs);
+    expect(useMeridianStore.getState().flightCount).toBe(0);
+
+    // Incoming live WS frame while in historical mode is cached without overwriting historical scene
+    engine.pushTelemetryFrame({
+      version: BINARY_PROTOCOL_VERSION,
+      layer: 'flights',
+      timestampMs: startUtc + 20_000,
+      entities: [
+        { entityId: 0x899001, lat: 25.5, lon: 121.9, alt: 10_000, heading: 60, speed: 245 },
+      ],
+    });
+    expect(useMeridianStore.getState().flightCount).toBe(0);
+
+    // Returning to LIVE exits historical mode and immediately restores the latest cached live frame
+    engine.returnToLive(startUtc + 25_000);
+    expect(useMeridianStore.getState().historicalMode).toBe(false);
+    expect(useMeridianStore.getState().liveClock).toBe(true);
+    expect(useMeridianStore.getState().flightCount).toBe(1);
+
+    // 10. Deep zoom minDistance (< 101) & selecting flight populates 3D track + earthquake & cable inspection
+    expect(controls.minDistance).toBeLessThan(101);
+    expect(engine.selectDynamicEntity('flights', 0x899001, false)).toBe(true);
+    expect(engine.entityTrack.group.visible).toBe(true);
+    expect(engine.entityTrack.dropLine.visible).toBe(true);
+
+    const firstEq = engine.staticLayers.getEarthquakeEvents()[0]!;
+    expect(engine.selectEarthquake(firstEq, false)).toBe(true);
+    expect(useMeridianStore.getState().selectedEarthquake?.id).toBe(firstEq.id);
+    expect(engine.entityTrack.group.visible).toBe(false);
+
+    const firstCable = engine.staticLayers.getCableSummaries()[0]!;
+    expect(engine.selectCable(firstCable, false)).toBe(true);
+    expect(useMeridianStore.getState().selectedCable?.id).toBe(firstCable.id);
+    expect(useMeridianStore.getState().selectedEarthquake).toBeNull();
+
+    // 11. Historical preset with focusLat/focusLon + ensureLayer re-enables earthquakes and slews camera toward Hualien
+    useMeridianStore.getState().setLayerVisible('earthquakes', false);
+    await engine.seekHistoricalTime(Date.UTC(2024, 3, 3, 6, 0, 0), {
+      pause: true,
+      focusLat: 23.81,
+      focusLon: 121.56,
+      focusDistance: 138,
+      ensureLayer: 'earthquakes',
+    });
+    expect(useMeridianStore.getState().layers.earthquakes).toBe(true);
+    const expectedFocusDir = latLonRadiusToCartesian(23.81, 121.56, 1);
+    const camDir = engine.camera.position.clone().normalize();
+    expect(
+      camDir.x * expectedFocusDir.x + camDir.y * expectedFocusDir.y + camDir.z * expectedFocusDir.z,
+    ).toBeGreaterThan(0.95);
+
+    engine.dispose();
+  });
+
+  it('supports offline globe mode silence, switchable HD basemaps, and unified cable/earthquake search selection', () => {
+    const loadSpy = vi.fn((_url, onLoad: (t: THREE.Texture) => void) => {
+      onLoad(new THREE.DataTexture(new Uint8Array(16), 2, 2));
+    });
+    useMeridianStore.setState({
+      serverMode: 'replay',
+      mapStyle: 'globe',
+      activeTileZoom: null,
+      filters: { satelliteGroup: 'ALL', minFlightAltitudeM: 0, searchQuery: '' },
+      layers: {
+        satellites: true,
+        flights: true,
+        ships: true,
+        cables: true,
+        earthquakes: true,
+        clouds: true,
+      },
+    });
+    const { container, canvas } = createMockDomElement();
+    const renderer: RendererLike = {
+      domElement: canvas as unknown as HTMLCanvasElement,
+      setPixelRatio: vi.fn(),
+      setSize: vi.fn(),
+      render: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const controls: ControlsLike = {
+      enabled: true,
+      target: new THREE.Vector3(0, 0, 0),
+      enableDamping: false,
+      dampingFactor: 0,
+      minDistance: EARTH_RADIUS_SCENE * 1.0022,
+      maxDistance: EARTH_RADIUS_SCENE * 8,
+      update: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const engine = new MeridianEngine({
+      container,
+      tleText: FALLBACK_TLE_TEXT,
+      earthOptions: { loadExternalTextures: false },
+      detailTileOptions: {
+        enabled: true,
+        tileLoader: { load: loadSpy },
+      },
+      createRenderer: () => renderer,
+      createControls: () => controls,
+      createWorker: () => createInlineSatelliteWorker(),
+    });
+
+    // 1. Offline Globe mode makes zero tile fetches even at street-level zoom (d = 100.22)
+    engine.camera.position.set(-100.22, 0, 0);
+    engine.stepFrame(16.6, Date.UTC(2026, 11, 26, 12, 0, 0));
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(engine.surfaceTiles.getActiveZoom()).toBeNull();
+    expect(useMeridianStore.getState().activeTileZoom).toBeNull();
+
+    // 2. Switching to OSM Streets streams high-res tiles & syncs activeTileZoom to store
+    useMeridianStore.getState().setMapStyle('osm');
+    engine.stepFrame(16.6, Date.UTC(2026, 11, 26, 12, 0, 1));
+    expect(engine.surfaceTiles.getMapStyle()).toBe('osm');
+    expect(loadSpy).toHaveBeenCalled();
+    expect(useMeridianStore.getState().activeTileZoom).toBeGreaterThanOrEqual(14);
+
+    // 3. Unified search indexes submarine cables & earthquakes and selects them cleanly
+    const sampleCable = engine.staticLayers.getCableSummaries()[0]!;
+    useMeridianStore.getState().setSearchQuery(sampleCable.name.slice(0, 8));
+    expect(
+      useMeridianStore
+        .getState()
+        .searchMatches.some((m) => m.kind === 'cables' && m.id === sampleCable.id),
+    ).toBe(true);
+    useMeridianStore.getState().setLayerVisible('cables', false);
+    expect(engine.selectByKindAndId('cables', sampleCable.id, true)).toBe(true);
+    expect(useMeridianStore.getState().layers.cables).toBe(true);
+    expect(useMeridianStore.getState().selectedCable?.id).toBe(sampleCable.id);
+
+    const sampleEq = engine.staticLayers.getEarthquakeEvents()[0]!;
+    useMeridianStore.getState().setSearchQuery(sampleEq.place.slice(0, 10));
+    expect(
+      useMeridianStore
+        .getState()
+        .searchMatches.some((m) => m.kind === 'earthquakes' && m.id === sampleEq.id),
+    ).toBe(true);
+    useMeridianStore.getState().setLayerVisible('earthquakes', false);
+    expect(engine.selectByKindAndId('earthquakes', sampleEq.id, true)).toBe(true);
+    expect(useMeridianStore.getState().layers.earthquakes).toBe(true);
+    expect(useMeridianStore.getState().selectedEarthquake?.id).toBe(sampleEq.id);
+
+    useMeridianStore.getState().setMapStyle('satellite');
+    useMeridianStore.getState().resetFilters();
+    engine.dispose();
   });
 });

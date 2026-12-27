@@ -53,7 +53,7 @@ export function inferSatelliteGroup(name: string): string {
   if (upper.includes('STARLINK')) return 'STARLINK';
   if (upper.includes('ONEWEB')) return 'ONEWEB';
   if (upper.includes('IRIDIUM')) return 'IRIDIUM';
-  if (upper.includes('GPS')) return 'GPS';
+  if (upper.includes('GPS') || upper.includes('NAVSTAR')) return 'GPS';
   if (upper.includes('GALILEO')) return 'GALILEO';
   if (upper.includes('ISS') || upper.includes('TIANHE') || upper.includes('CSS')) {
     return 'STATIONS';
@@ -239,6 +239,13 @@ export function computeSatelliteTelemetry(
     return null;
   }
 
+  const inclinationDeg =
+    Number.isFinite(record.satrec.inclo) ? (record.satrec.inclo * 180) / Math.PI : undefined;
+  const periodMin =
+    Number.isFinite(record.satrec.no) && record.satrec.no > 0
+      ? (2 * Math.PI) / record.satrec.no
+      : undefined;
+
   return {
     noradId: record.noradId,
     name: record.name,
@@ -248,6 +255,8 @@ export function computeSatelliteTelemetry(
     lon,
     altKm,
     velocityKmS,
+    inclinationDeg,
+    periodMin,
     timestampMs,
   };
 }

@@ -1,5 +1,6 @@
 import {
   MAX_UINT32,
+  lookupAirlineByCallsign,
   normalizeDegrees360,
   type DataSourceOrigin,
   type EntityMetadata,
@@ -54,8 +55,17 @@ export function parseOpenSkyStates(payload: unknown, nowMs: number): EntityMetad
     if (!Number.isFinite(lat) || lat < -90 || lat > 90) continue;
     if (!Number.isFinite(lon) || lon < -180 || lon > 180) continue;
 
-    const rawAlt = typeof row[7] === 'number' ? row[7] : typeof row[13] === 'number' ? row[13] : 0;
-    const alt = Number.isFinite(rawAlt) ? Math.max(0, rawAlt) : 0;
+    const baroAltitudeM =
+      typeof row[7] === 'number' && Number.isFinite(row[7]) ? Math.max(0, row[7]) : undefined;
+    const geoAltitudeM =
+      typeof row[13] === 'number' && Number.isFinite(row[13]) ? Math.max(0, row[13]) : undefined;
+    const alt = baroAltitudeM ?? geoAltitudeM ?? 0;
+
+    const onGround = typeof row[8] === 'boolean' ? row[8] : undefined;
+    const verticalRateMs =
+      typeof row[11] === 'number' && Number.isFinite(row[11]) ? row[11] : undefined;
+    const squawk =
+      typeof row[14] === 'string' && row[14].trim().length > 0 ? row[14].trim() : undefined;
 
     const rawSpeed = typeof row[9] === 'number' ? row[9] : 0;
     const speed = Number.isFinite(rawSpeed) && rawSpeed >= 0 ? rawSpeed : 0;
@@ -65,6 +75,7 @@ export function parseOpenSkyStates(payload: unknown, nowMs: number): EntityMetad
 
     const callsignRaw = typeof row[1] === 'string' ? row[1].trim() : '';
     const callsign = callsignRaw.length > 0 ? callsignRaw : icaoHex.toUpperCase();
+    const airlineMatch = lookupAirlineByCallsign(callsign);
     const originCountry = typeof row[2] === 'string' && row[2].trim().length > 0 ? row[2].trim() : 'Unknown';
     const lastContactSec = typeof row[4] === 'number' && Number.isFinite(row[4]) ? row[4] : null;
     const lastSeenMs = lastContactSec !== null ? Math.round(lastContactSec * 1000) : nowMs;
@@ -77,6 +88,15 @@ export function parseOpenSkyStates(payload: unknown, nowMs: number): EntityMetad
       name: callsign,
       originCountry,
       category: 'Aircraft',
+      airline: airlineMatch?.ref.en,
+      airlineIcao: airlineMatch?.ref.icao,
+      airlineIata: airlineMatch?.ref.iata,
+      flightNumber: airlineMatch?.flightNumber,
+      baroAltitudeM,
+      geoAltitudeM,
+      verticalRateMs,
+      squawk,
+      onGround,
       lat,
       lon,
       alt,
@@ -95,7 +115,7 @@ export class OpenSkyCollector implements TelemetryCollector<OpenSkySnapshot> {
 
   private readonly cache: EntityCache<EntityMetadata>;
   private readonly url: string;
-  private readonly enableUpstream: boolean;
+  private enableUpstream: boolean;
   private readonly username?: string;
   private readonly password?: string;
   private readonly bbox?: BoundingBox | null;
@@ -148,6 +168,13 @@ export class OpenSkyCollector implements TelemetryCollector<OpenSkySnapshot> {
       source: this.source,
       updatedAt: this.updatedAt,
     };
+  }
+
+  public setUpstreamEnabled(enabled: boolean): void {
+    this.enableUpstream = enabled;
+    if (!enabled) {
+      this.stop();
+    }
   }
 
   public async refresh(force = false): Promise<OpenSkySnapshot> {

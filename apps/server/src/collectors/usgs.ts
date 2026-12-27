@@ -1,13 +1,23 @@
-import type { DataSourceOrigin, EarthquakeEvent, EarthquakesResponse } from '@meridian/shared';
+import type {
+  DataSourceOrigin,
+  EarthquakeEvent,
+  EarthquakesResponse,
+  HistoricalEarthquakesResponse,
+} from '@meridian/shared';
 import { createFallbackEarthquakes } from '../data/fallbackFixtures.js';
 import type { CollectorStatus, FetchLike, TelemetryCollector } from './types.js';
 
 export const DEFAULT_USGS_URL =
   'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson';
+export const DEFAULT_USGS_HISTORICAL_URL =
+  'https://earthquake.usgs.gov/fdsnws/event/1/query';
 export const DEFAULT_USGS_MIN_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const HISTORICAL_CACHE_BUCKET_MS = 5 * 60 * 1000;
+const MAX_HISTORICAL_CACHE_ENTRIES = 48;
 
 export interface UsgsCollectorOptions {
   url?: string;
+  historicalUrl?: string;
   minIntervalMs?: number;
   enableUpstream?: boolean;
   fetchFn?: FetchLike;
@@ -67,16 +77,20 @@ export class UsgsCollector implements TelemetryCollector<EarthquakesResponse> {
   public readonly minIntervalMs: number;
 
   private readonly url: string;
-  private readonly enableUpstream: boolean;
+  private readonly historicalUrl: string;
+  private enableUpstream: boolean;
   private readonly fetchFn: FetchLike | null;
   private readonly now: () => number;
 
+  private readonly bundledSnapshot: EarthquakesResponse;
   private snapshot: EarthquakesResponse;
+  private readonly historicalCache = new Map<string, HistoricalEarthquakesResponse>();
   private lastUpstreamAttemptMs: number | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: UsgsCollectorOptions = {}) {
     this.url = options.url ?? DEFAULT_USGS_URL;
+    this.historicalUrl = options.historicalUrl ?? DEFAULT_USGS_HISTORICAL_URL;
     this.minIntervalMs = Math.max(1000, options.minIntervalMs ?? DEFAULT_USGS_MIN_INTERVAL_MS);
     this.enableUpstream = options.enableUpstream ?? false;
     this.now = options.now ?? (() => Date.now());
@@ -84,11 +98,12 @@ export class UsgsCollector implements TelemetryCollector<EarthquakesResponse> {
       options.fetchFn ?? (typeof globalThis.fetch === 'function' ? (globalThis.fetch as unknown as FetchLike) : null);
 
     const initialNow = this.now();
-    this.snapshot = {
+    this.bundledSnapshot = {
       source: 'fallback',
       updatedAt: new Date(initialNow).toISOString(),
       events: createFallbackEarthquakes(initialNow),
     };
+    this.snapshot = this.bundledSnapshot;
   }
 
   public getStatus(): CollectorStatus {
@@ -107,6 +122,21 @@ export class UsgsCollector implements TelemetryCollector<EarthquakesResponse> {
       updatedAt: this.snapshot.updatedAt,
       events: this.snapshot.events,
     };
+  }
+
+  public getBundledSnapshot(): EarthquakesResponse {
+    return {
+      source: this.bundledSnapshot.source,
+      updatedAt: this.bundledSnapshot.updatedAt,
+      events: this.bundledSnapshot.events,
+    };
+  }
+
+  public setUpstreamEnabled(enabled: boolean): void {
+    this.enableUpstream = enabled;
+    if (!enabled) {
+      this.stop();
+    }
   }
 
   public async refresh(force = false): Promise<EarthquakesResponse> {
@@ -153,6 +183,81 @@ export class UsgsCollector implements TelemetryCollector<EarthquakesResponse> {
     }
 
     return this.getSnapshot();
+  }
+
+  /**
+   * Fetch real historical earthquakes from USGS FDSNWS for `[atMs - windowHours, atMs]`
+   * when upstream is enabled, or time-filter cached events when offline.
+   */
+  public async fetchHistorical(
+    atMs: number,
+    windowHours = 24,
+  ): Promise<HistoricalEarthquakesResponse> {
+    const safeHours = Number.isFinite(windowHours)
+      ? Math.max(1, Math.min(168, Math.round(windowHours)))
+      : 24;
+    const windowEndMs = Math.round(atMs);
+    const windowStartMs = windowEndMs - safeHours * 3_600_000;
+    const cacheKey = `${Math.floor(windowEndMs / HISTORICAL_CACHE_BUCKET_MS)}:${safeHours}`;
+
+    const cached = this.historicalCache.get(cacheKey);
+    if (cached && (!this.enableUpstream || cached.source === 'live')) {
+      return {
+        ...cached,
+        windowStartMs,
+        windowEndMs,
+      };
+    }
+
+    const nowMs = this.now();
+    if (this.enableUpstream && this.fetchFn) {
+      const params = new URLSearchParams({
+        format: 'geojson',
+        starttime: new Date(windowStartMs).toISOString(),
+        endtime: new Date(windowEndMs).toISOString(),
+        minmagnitude: '2.5',
+        limit: '500',
+      });
+      try {
+        const response = await this.fetchFn(`${this.historicalUrl}?${params.toString()}`);
+        if (!response.ok) {
+          throw new Error(`USGS historical HTTP ${response.status}`);
+        }
+        const payload = await response.json();
+        if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { features?: unknown }).features)) {
+          throw new Error('Invalid USGS historical GeoJSON payload');
+        }
+        const events = parseUsgsGeoJson(payload);
+        const result: HistoricalEarthquakesResponse = {
+          source: 'live',
+          updatedAt: new Date(nowMs).toISOString(),
+          events,
+          windowStartMs,
+          windowEndMs,
+        };
+        if (this.historicalCache.size >= MAX_HISTORICAL_CACHE_ENTRIES) {
+          const oldestKey = this.historicalCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.historicalCache.delete(oldestKey);
+          }
+        }
+        this.historicalCache.set(cacheKey, result);
+        return result;
+      } catch {
+        // Fall through to honest time-filtered local cache below
+      }
+    }
+
+    const filteredEvents = this.snapshot.events.filter(
+      (ev) => ev.timeMs >= windowStartMs && ev.timeMs <= windowEndMs,
+    );
+    return {
+      source: this.snapshot.source === 'live' ? 'cache' : 'fallback',
+      updatedAt: this.snapshot.updatedAt,
+      events: filteredEvents,
+      windowStartMs,
+      windowEndMs,
+    };
   }
 
   public start(intervalMs: number = this.minIntervalMs): void {
